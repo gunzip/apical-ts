@@ -1,0 +1,34 @@
+openapi: 3.0.4
+info:
+  title: Mini API
+  version: 1.0.0
+servers:
+  - url: https://mini.test
+paths:
+  /things/{thingId}:
+    get:
+      operationId: getThing
+      parameters:
+        - name: thingId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the thing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Thing"
+components:
+  schemas:
+    Thing:
+      type: object
+      required:
+        - id
+      properties:
+        id:
+          type: string
+        name:
+          type: string
