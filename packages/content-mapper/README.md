@@ -104,6 +104,13 @@ object (`export default configureOperations(operations, globalConfig)`) reads
 better but makes all operations and schemas reachable from module scope, which
 defeats tree-shaking.
 
+Specs split across files work: apical resolves relative `$ref`s while
+generating. A file that generates nothing — a fragment holding only `$ref`
+targets, say — is served as its own text, so an
+`import fragment from "./fragment.yaml"` yields a `string` instead of an empty
+module. That matters because every `.yaml` under an `include` glob becomes a
+module of its own.
+
 ## Bundling
 
 Types are half the job: nothing knows how to execute a `.yaml` import until
@@ -167,6 +174,11 @@ it is the same price whether the client was generated ahead of time or not.
   automatically.
 - Watch mode watches the entry spec only. Editing a file pulled in through an
   external `$ref` does not trigger a rebuild until the entry spec changes.
+- Remote documents are not supported, neither as the imported module
+  (`import { x } from "https://example.com/openapi.yaml"`, which TypeScript
+  rejects before any mapper runs) nor as an `http(s)` `$ref` inside the spec,
+  which apical's ref parser cannot fetch. Download the spec and its referenced
+  files, then import the local path.
 - Webpack and Jest have no integration yet; Node, esbuild, tsup, Vite and Rollup
   are covered.
 

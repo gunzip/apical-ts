@@ -250,6 +250,56 @@ describe("buildFacade", () => {
       await expect(stat(target)).resolves.toBeTruthy();
     }
   });
+
+  it("serves a fragment as its own text, so split specs still compile", async () => {
+    const directory = await tempDir();
+    const content = "Pet:\n  type: object\n";
+    const spec = await specFile(directory, content);
+
+    const module = await buildVirtualModule(spec, {
+      cacheDir: directory,
+      generate: async (options: GenerateInput) => {
+        const files = [
+          ["client/index.ts", "// No valid operations found to export\n"],
+          ["client/runtime.ts", "export type Config = {};\n"],
+          ["schemas/index.ts", "export {\n};\n"],
+          ["schemas/runtime.ts", "export type Config = {};\n"],
+        ] as const;
+        for (const [name, text] of files) {
+          const target = path.join(options.output, name);
+          await mkdir(path.dirname(target), { recursive: true });
+          await writeFile(target, text, "utf8");
+        }
+      },
+    });
+
+    expect(module).toBe(`export default ${JSON.stringify(content)};\n`);
+  });
+
+  it("keeps the facade when only schemas were generated", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "components: {}\n");
+
+    const module = await buildVirtualModule(spec, {
+      cacheDir: directory,
+      generate: async (options: GenerateInput) => {
+        const files = [
+          ["client/index.ts", "// No valid operations found to export\n"],
+          ["schemas/index.ts", 'export * from "./Pet.ts";\n'],
+          ["schemas/Pet.ts", "export const Pet = {};\n"],
+        ] as const;
+        for (const [name, text] of files) {
+          const target = path.join(options.output, name);
+          await mkdir(path.dirname(target), { recursive: true });
+          await writeFile(target, text, "utf8");
+        }
+      },
+    });
+
+    expect(module).toContain('export * from "./');
+    expect(module).toContain("schemas/index.ts");
+    expect(module).not.toContain("export default");
+  });
 });
 
 describe("withStdoutSuppressed", () => {

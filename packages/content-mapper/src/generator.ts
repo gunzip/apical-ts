@@ -261,11 +261,47 @@ export function buildFacade(specPath: string, outDir: string): string {
   ].join("\n");
 }
 
-/** Generates (or reuses) the client for `specPath` and returns the facade. */
+/** Files apical writes next to the per-operation and per-schema modules. */
+const SUPPORT_FILES = new Set(["index.ts", "runtime.ts"]);
+
+async function hasModules(directory: string): Promise<boolean> {
+  try {
+    const entries = await readdir(directory);
+    return entries.some((entry) => !SUPPORT_FILES.has(entry));
+  } catch {
+    return false;
+  }
+}
+
+async function producedModules(outDir: string): Promise<boolean> {
+  const [client, schemas] = await Promise.all([
+    hasModules(path.join(outDir, "client")),
+    hasModules(path.join(outDir, "schemas")),
+  ]);
+  return client || schemas;
+}
+
+/** Module served for a `.yaml` that no client was generated from. */
+function buildTextModule(text: string): string {
+  return `export default ${JSON.stringify(text)};\n`;
+}
+
+/**
+ * Generates (or reuses) the client for `specPath` and returns the module
+ * TypeScript and the bundlers serve for that import.
+ *
+ * A `.yaml` reachable from an `include` glob becomes a module of its own, so a
+ * file holding nothing but `$ref` targets is generated like a spec. apical
+ * answers with an empty client, and an empty module stops the project with
+ * `TS2306`; serving the raw text keeps split specs compiling.
+ */
 export async function buildVirtualModule(
   specPath: string,
   options: EnsureGeneratedOptions = {},
 ): Promise<string> {
   const outDir = await ensureGenerated(specPath, options);
+  if (!(await producedModules(outDir))) {
+    return buildTextModule(await readFile(specPath, "utf8"));
+  }
   return buildFacade(specPath, outDir);
 }

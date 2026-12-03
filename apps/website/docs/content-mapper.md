@@ -102,6 +102,12 @@ The plugins mark the module side-effect free, so
 `import * as api from "./petstore.yaml"` tree-shakes to the operations the
 application actually calls.
 
+The spec has to live on disk. A remote import
+(`import ... from "https://example.com/openapi.yaml"`) is rejected by TypeScript
+before the mapper is asked anything, and an `http(s)` `$ref` inside the spec
+fails in apical's ref parser, which only reads files. Download the document, or
+generate a local copy in CI, then import that path.
+
 ## Trade-offs
 
 Importing the spec is the whole point, so it cuts both ways: generation happens
