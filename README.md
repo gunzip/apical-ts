@@ -21,6 +21,24 @@ npx @apical-ts/craft generate \
   --client --server
 ```
 
+## No codegen, if you prefer
+
+[`@apical-ts/content-mapper`](packages/content-mapper) imports the OpenAPI
+document straight from TypeScript, using a TypeScript 7.1 content mapper, and
+exposes the same operation functions and zod schemas without writing a generated
+folder:
+
+```ts
+import { getPetById, type Pet } from "./petstore.yaml";
+
+const response = await getPetById({ path: { petId: 42n } });
+```
+
+Import it directly when type checking, and let the esbuild/Vite plugin or the
+Node loader resolve it at run time. See the
+[package README](packages/content-mapper/README.md) and the
+[docs page](https://gunzip.github.io/apical-ts/docs/content-mapper).
+
 ## Strict types and runtime validation
 
 Each generated client operation is a standalone, tree-shakable function that

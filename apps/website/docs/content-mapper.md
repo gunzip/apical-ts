@@ -1,0 +1,119 @@
+---
+id: content-mapper
+title: Importing a Spec Without Codegen
+description:
+  Use @apical-ts/content-mapper to import an OpenAPI document directly from
+  TypeScript and get the generated apical-ts client without a code-generation
+  step.
+keywords:
+  [
+    content mapper,
+    TypeScript 7.1,
+    no codegen,
+    OpenAPI import,
+    yaml import,
+    type resolver,
+  ]
+---
+
+# Importing a Spec Without Codegen
+
+`@apical-ts/content-mapper` turns an OpenAPI document into a TypeScript module.
+You import the `.yaml` file and use the same operation functions, zod schemas
+and inferred types that `@apical-ts/craft` would have written to disk.
+
+```ts
+import { getPetById, type Pet } from "./petstore.yaml";
+
+const res = await getPetById({
+  path: { petId: 42n },
+  headers: { api_key: "secret" },
+});
+
+if (res.isValid && res.status === "200") {
+  const pet: Pet = res.parsed.data;
+}
+```
+
+Nothing is reimplemented: the mapper runs the real generator behind a TypeScript
+7.1
+[content mapper](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/)
+and hands the compiler a small module that re-exports the generated files.
+
+## Requirements
+
+- TypeScript 7.1 or newer for type checking (`tsc --noEmit --runExternalCode`).
+- `zod` v4 and `@standard-schema/spec` in the project, because the generated
+  code imports them.
+
+## Setup
+
+```bash
+pnpm add @apical-ts/content-mapper zod @standard-schema/spec
+pnpm add -D typescript@beta
+```
+
+```json
+{
+  "compilerOptions": {
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "contentMappers": [
+    {
+      "package": "@apical-ts/content-mapper",
+      "extensions": [".yaml", ".yml"]
+    }
+  ]
+}
+```
+
+Add `.apical` to `.gitignore`: generated output is cached next to the spec and
+rebuilt on demand.
+
+## Running the result
+
+Types are only half of it; something has to resolve the import at run time.
+
+```bash
+# Node
+node --import @apical-ts/content-mapper/register ./src/app.ts
+```
+
+```js
+// esbuild and tsup
+import { apicalOas } from "@apical-ts/content-mapper/plugin";
+await esbuild.build({
+  entryPoints: ["src/app.ts"],
+  bundle: true,
+  plugins: [apicalOas()],
+});
+```
+
+```js
+// Vite and Rollup
+import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
+export default defineConfig({ plugins: [apicalOasRollup()] });
+```
+
+The plugins mark the module side-effect free, so
+`import * as api from "./petstore.yaml"` tree-shakes to the operations the
+application actually calls.
+
+The spec has to live on disk. A remote import
+(`import ... from "https://example.com/openapi.yaml"`) is rejected by TypeScript
+before the mapper is asked anything, and an `http(s)` `$ref` inside the spec
+fails in apical's ref parser, which only reads files. Download the document, or
+generate a local copy in CI, then import that path.
+
+## Trade-offs
+
+Importing the spec is the whole point, so it cuts both ways: generation happens
+during type checking and bundling, not once in a watched script. Keep it in mind
+when the spec is large, since every operation and schema the import touches is
+type checked and, if used, bundled together with zod.
+
+The package README covers the details: cache location, `APICAL_CACHE_DIR`,
+diagnostics inside generated code and the integrations that do not exist yet.

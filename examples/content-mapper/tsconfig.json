@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src/**/*.ts", "vite-entry.ts"],
+  "contentMappers": [
+    {
+      "package": "@apical-ts/content-mapper",
+      "extensions": [".yaml", ".yml"]
+    }
+  ]
+}

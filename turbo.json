@@ -37,6 +37,9 @@
       "dependsOn": ["generate"],
       "outputs": ["dist/**"]
     },
+    "@apical-ts/example-content-mapper#typecheck:code": {
+      "dependsOn": ["^build"]
+    },
     "test:coverage": {
       "dependsOn": ["^build"],
       "inputs": [

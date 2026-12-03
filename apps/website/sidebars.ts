@@ -17,6 +17,7 @@ const sidebars: SidebarsConfig = {
   docsSidebar: [
     "introduction",
     "cli-usage",
+    "content-mapper",
     "generated-architecture",
     {
       collapsible: false,

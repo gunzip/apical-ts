@@ -1,0 +1,170 @@
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  GENERATION_FAILED_CODE,
+  createProtocolHandler,
+} from "../src/protocol.js";
+
+const FACADE = 'export * from "../.apical/cache/client/index.ts";\n';
+
+const encode = (input: unknown) => JSON.stringify(input);
+
+const open = (handler: ReturnType<typeof createProtocolHandler>) =>
+  handler.handleMessage(
+    encode({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "openProject",
+      params: { projectHandle: "p1" },
+    }),
+  );
+
+describe("createProtocolHandler", () => {
+  it("reports the diagnostic source it uses", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { positionEncodings: ["utf-8", "utf-16"] },
+      }),
+    );
+
+    expect(response?.result).toEqual({
+      diagnosticSource: "apical",
+      positionEncoding: "utf-8",
+    });
+  });
+
+  it("falls back to utf-16 when the client does not offer utf-8", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    );
+
+    expect(response?.result).toEqual({
+      diagnosticSource: "apical",
+      positionEncoding: "utf-16",
+    });
+  });
+
+  it("returns a .ts module for a spec import", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+    await open(handler);
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/app/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenCalledWith("/app/petstore.yaml");
+    expect(response?.result).toEqual({ extension: ".ts", text: FACADE });
+  });
+
+  it("refuses to transform a project it never opened", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/app/petstore.yaml", projectHandle: "unknown" },
+      }),
+    );
+
+    expect(response?.error?.code).toBe(-32603);
+    expect(response?.error?.message).toContain("Project has not been opened");
+  });
+
+  it("turns a generation failure into a diagnostic instead of throwing", async () => {
+    const handler = createProtocolHandler({
+      buildModule: async () => {
+        throw new Error("boom");
+      },
+    });
+    await open(handler);
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/app/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    const result = response?.result as {
+      diagnostics: { code: number; messageText: string }[];
+      text: string;
+    };
+    expect(result.diagnostics[0]?.code).toBe(GENERATION_FAILED_CODE);
+    expect(result.diagnostics[0]?.messageText).toContain("boom");
+    expect(result.text).toContain("apicalGenerationFailed");
+  });
+
+  it("rejects unknown methods", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({ jsonrpc: "2.0", id: 1, method: "hover" }),
+    );
+
+    expect(response?.error?.code).toBe(-32601);
+  });
+
+  it("answers a notification with nothing", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        method: "closeProject",
+        params: { projectHandle: "p1" },
+      }),
+    );
+
+    expect(response).toBeUndefined();
+  });
+
+  it("reports malformed JSON and invalid requests", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    expect((await handler.handleMessage("{oops"))?.error?.code).toBe(-32700);
+    expect((await handler.handleMessage('{"method":1}'))?.error?.code).toBe(
+      -32600,
+    );
+  });
+
+  it("closes a project so later transforms are rejected", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+    await open(handler);
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "closeProject",
+        params: { projectHandle: "p1" },
+      }),
+    );
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "transform",
+        params: { fileName: "/app/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(response?.error?.code).toBe(-32603);
+  });
+});
