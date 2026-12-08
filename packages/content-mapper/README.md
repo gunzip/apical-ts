@@ -88,11 +88,12 @@ TypeScript then checks those files as ordinary modules. Operation signatures,
 `bigint` coercion, required headers, discriminated response types and zod
 inference all come from the generator, not from a second implementation.
 
-The hash covers the spec content and the `@apical-ts/craft` version, so editing
-the spec or upgrading the engine regenerates; the rest of the time the cached
-output is reused and type checking stays fast. Generation writes into a staging
-directory and renames it into place, so an interrupted run cannot leave a
-half-written cache behind.
+The hash covers the spec content, any transitively referenced local `$ref` files
+and the `@apical-ts/craft` version, so editing the spec, a `$ref` target or
+upgrading the engine regenerates; the rest of the time the cached output is
+reused and type checking stays fast. Generation writes into a staging directory
+and publishes it atomically without disturbing concurrent processes, so an
+interrupted or parallel run cannot leave a half-written cache behind.
 
 The cache lives next to the spec rather than in `node_modules` because Node
 refuses to strip types for files under `node_modules`. Add `.apical` to your
@@ -105,11 +106,12 @@ better but makes all operations and schemas reachable from module scope, which
 defeats tree-shaking.
 
 Specs split across files work: apical resolves relative `$ref`s while
-generating. A file that generates nothing — a fragment holding only `$ref`
-targets, say — is served as its own text, so an
-`import fragment from "./fragment.yaml"` yields a `string` instead of an empty
-module. That matters because every `.yaml` under an `include` glob becomes a
-module of its own.
+generating, and the cache key tracks every local `$ref` file transitively.
+Non-OpenAPI `.yaml` files (such as `$ref` fragments or app config files without
+a top-level `openapi`/`swagger` version field) bypass generation: the bundlers
+and Node loader leave them to downstream plugins/loaders, while the TypeScript
+content mapper serves them as raw text so every `.yaml` under an `include` glob
+keeps compiling without `TS2306`.
 
 ## Bundling
 
@@ -145,6 +147,9 @@ export default defineConfig({ plugins: [apicalOasRollup()] });
 Both plugins run the same generator, so generation happens inside the build and
 there is no separate step to remember. Rollup gets `moduleSideEffects: false`
 from the plugin; esbuild reaches the same result through its own analysis.
+Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; you can also
+narrow interception explicitly with `{ include, exclude, cacheDir }` options
+(e.g. `apicalOasRollup({ include: /\.openapi\.ya?ml$/ })`).
 
 Measured on the example in this repository (one operation and two operations,
 trimmed Petstore, zod kept external):
@@ -172,8 +177,9 @@ it is the same price whether the client was generated ahead of time or not.
   to the YAML yet.
 - One cache directory per spec revision accumulates; nothing prunes old hashes
   automatically.
-- Watch mode watches the entry spec only. Editing a file pulled in through an
-  external `$ref` does not trigger a rebuild until the entry spec changes.
+- `tsc --watch` watches the entry spec only (TypeScript's content-mapper
+  protocol has no dependency list yet). esbuild, Rollup and Vite watch mode
+  watch local `$ref` targets as well.
 - Remote documents are not supported, neither as the imported module
   (`import { x } from "https://example.com/openapi.yaml"`, which TypeScript
   rejects before any mapper runs) nor as an `http(s)` `$ref` inside the spec,

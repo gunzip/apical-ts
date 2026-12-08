@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,19 +32,37 @@ afterEach(async () => {
 });
 
 describe("resolve", () => {
-  it("turns a relative spec import into a module URL", async () => {
-    const result = await resolve(
-      "./petstore.yaml",
-      { parentURL: "file:///app/src/main.ts" },
-      nextResolve,
-    );
+  it("turns a relative OpenAPI spec import into a module URL", async () => {
+    const parentURL = pathToFileURL(
+      path.join(import.meta.dirname, "fixtures", "main.ts"),
+    ).href;
+    const result = await resolve("./mini.yaml", { parentURL }, nextResolve);
 
     expect(result).toEqual({
       format: "module",
       shortCircuit: true,
-      url: "file:///app/src/petstore.yaml",
+      url: pathToFileURL(FIXTURE).href,
     });
     expect(nextResolve).not.toHaveBeenCalled();
+  });
+
+  it("passes non-OpenAPI YAML files through to the default resolver", async () => {
+    const configPath = path.join(cacheDir, "config.yaml");
+    await writeFile(configPath, "port: 3000\n", "utf8");
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    const result = await resolve("./config.yaml", { parentURL }, nextResolve);
+
+    expect(result.url).toBe("resolved:./config.yaml");
+    expect(nextResolve).toHaveBeenCalledWith("./config.yaml", { parentURL });
+  });
+
+  it("leaves missing YAML files to the default resolver", async () => {
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    await resolve("./missing.yaml", { parentURL }, nextResolve);
+
+    expect(nextResolve).toHaveBeenCalled();
   });
 
   it("leaves other imports to the default resolver", async () => {
@@ -67,7 +85,7 @@ describe("resolve", () => {
 });
 
 describe("load", () => {
-  it("serves the generated client for a spec URL", async () => {
+  it("serves the generated client for an OpenAPI spec URL", async () => {
     const result = await load(pathToFileURL(FIXTURE).href, undefined, nextLoad);
 
     expect(result.format).toBe("module");
@@ -76,6 +94,17 @@ describe("load", () => {
     expect(source).toContain('export * from "');
     expect(source).toContain("client/index.ts");
     expect(nextLoad).not.toHaveBeenCalled();
+  });
+
+  it("passes non-OpenAPI YAML files through to the default loader", async () => {
+    const configPath = path.join(cacheDir, "config.yaml");
+    await writeFile(configPath, "port: 3000\n", "utf8");
+    const url = pathToFileURL(configPath).href;
+
+    const result = await load(url, undefined, nextLoad);
+
+    expect(result.source).toBe(`loaded:${url}`);
+    expect(nextLoad).toHaveBeenCalled();
   });
 
   it("leaves other files to the default loader", async () => {

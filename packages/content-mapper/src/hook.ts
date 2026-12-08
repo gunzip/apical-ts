@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 import { buildVirtualModule } from "./generator.js";
-import { isSpecId } from "./spec.js";
+import { isOpenApiFile, isSpecId } from "./spec.js";
 
 interface ResolveContext {
   parentURL?: string;
@@ -27,8 +27,9 @@ interface LoadedModule {
 type NextLoad = (url: string, context: unknown) => Promise<LoadedModule>;
 
 /**
- * Node module hooks: a `.yaml` import becomes the generated TypeScript facade,
- * which Node then type-strips like any other TypeScript file.
+ * Node module hooks: an OpenAPI `.yaml`/`.yml` import becomes the generated
+ * TypeScript facade, which Node then type-strips like any other TypeScript
+ * file. Non-OpenAPI YAML files are passed through to downstream loaders.
  *
  * Enable it with `node --import @apical-ts/content-mapper/register app.ts`.
  */
@@ -38,11 +39,14 @@ export async function resolve(
   nextResolve: NextResolve,
 ): Promise<ResolvedModule> {
   if (isSpecId(specifier) && context.parentURL?.startsWith("file:")) {
-    return {
-      format: "module",
-      shortCircuit: true,
-      url: new URL(specifier, context.parentURL).href,
-    };
+    const resolved = new URL(specifier, context.parentURL);
+    if (await isOpenApiFile(fileURLToPath(resolved))) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        url: resolved.href,
+      };
+    }
   }
   return nextResolve(specifier, context);
 }
@@ -53,8 +57,11 @@ export async function load(
   nextLoad: NextLoad,
 ): Promise<LoadedModule> {
   if (url.startsWith("file:") && isSpecId(new URL(url).pathname)) {
-    const source = await buildVirtualModule(fileURLToPath(url));
-    return { format: "module", shortCircuit: true, source };
+    const filePath = fileURLToPath(url);
+    if (await isOpenApiFile(filePath)) {
+      const source = await buildVirtualModule(filePath);
+      return { format: "module", shortCircuit: true, source };
+    }
   }
   return nextLoad(url, context);
 }
