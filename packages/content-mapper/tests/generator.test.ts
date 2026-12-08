@@ -18,6 +18,7 @@ import {
   craftVersion,
   defaultCacheRoot,
   ensureGenerated,
+  isProcessAlive,
   resolveCraftEntry,
   withStdoutSuppressed,
   type GenerateFn,
@@ -74,6 +75,29 @@ describe("cacheKey", () => {
 
   it("is stable for the same input", () => {
     expect(cacheKey("a", "1.0.0")).toBe(cacheKey("a", "1.0.0"));
+  });
+
+  it("changes when a referenced $ref file changes or appears", () => {
+    const missing = cacheKey("a", "1.0.0", [
+      { content: null, relativePath: "pet.yaml" },
+    ]);
+    const present = cacheKey("a", "1.0.0", [
+      { content: Buffer.from("missing"), relativePath: "pet.yaml" },
+    ]);
+    const edited = cacheKey("a", "1.0.0", [
+      { content: Buffer.from("type: string"), relativePath: "pet.yaml" },
+    ]);
+
+    expect(missing).not.toBe(present);
+    expect(present).not.toBe(edited);
+  });
+});
+
+describe("isProcessAlive", () => {
+  it("recognizes the current process and rejects invalid PIDs", () => {
+    expect(isProcessAlive(process.pid)).toBe(true);
+    expect(isProcessAlive(0)).toBe(false);
+    expect(isProcessAlive(-1)).toBe(false);
   });
 });
 
@@ -203,6 +227,133 @@ describe("ensureGenerated", () => {
     await expect(stat(stale)).rejects.toThrow();
   });
 
+  it("preserves active staging directories owned by a live concurrent process", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const liveStaging = path.join(
+      directory,
+      `${cacheKey("openapi: 3.0.4\n")}.staging-98765-${Date.now()}-abcd1234`,
+    );
+    const deadStaging = path.join(
+      directory,
+      `${cacheKey("openapi: 3.0.4\n")}.staging-11111-${Date.now()}-deadbeef`,
+    );
+    await mkdir(liveStaging, { recursive: true });
+    await mkdir(deadStaging, { recursive: true });
+
+    await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate: fakeGenerate(),
+      isProcessAlive: (pid) => pid === 98765,
+    });
+
+    await expect(stat(liveStaging)).resolves.toBeTruthy();
+    await expect(stat(deadStaging)).rejects.toThrow();
+  });
+
+  it("does not clobber a cache completed by a concurrent process mid-generation", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+
+    const result = await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate: async (options) => {
+        // Simulate another process finishing and publishing `outDir` while this
+        // process is still generating into its staging directory.
+        await mkdir(outDir, { recursive: true });
+        await writeFile(path.join(outDir, "winner.txt"), "from-other", "utf8");
+        await writeFile(path.join(outDir, ".complete"), "", "utf8");
+
+        await mkdir(options.output, { recursive: true });
+        await writeFile(
+          path.join(options.output, "winner.txt"),
+          "from-this",
+          "utf8",
+        );
+      },
+    });
+
+    expect(result).toBe(outDir);
+    expect(await readFile(path.join(outDir, "winner.txt"), "utf8")).toBe(
+      "from-other",
+    );
+    await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
+  });
+
+  it("replaces an incomplete cache directory lacking the completion marker", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    await mkdir(outDir, { recursive: true });
+    await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
+
+    const result = await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate: fakeGenerate(),
+    });
+
+    expect(result).toBe(outDir);
+    await expect(stat(path.join(outDir, "partial.txt"))).rejects.toThrow();
+    await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
+  });
+
+  it("regenerates when an external $ref target changes", async () => {
+    const directory = await tempDir();
+    const schemaPath = path.join(directory, "pet.yaml");
+    const specPath = path.join(directory, "api.yaml");
+    await writeFile(
+      schemaPath,
+      "type: object\nrequired: [id]\nproperties:\n  id:\n    type: string\n",
+      "utf8",
+    );
+    await writeFile(
+      specPath,
+      [
+        "openapi: 3.0.4",
+        "info: { title: Split, version: 1.0.0 }",
+        "paths:",
+        "  /pets:",
+        "    get:",
+        "      operationId: listPets",
+        "      responses:",
+        '        "200":',
+        "          description: ok",
+        "          content:",
+        "            application/json:",
+        "              schema:",
+        '                $ref: "#/components/schemas/Pet"',
+        "components:",
+        "  schemas:",
+        "    Pet:",
+        '      $ref: "./pet.yaml"',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const cacheDir = await tempDir();
+    const first = await ensureGenerated(specPath, { cacheDir });
+    const firstPet = await readFile(
+      path.join(first, "schemas", "Pet.ts"),
+      "utf8",
+    );
+    expect(firstPet).not.toContain("nickname");
+
+    await writeFile(
+      schemaPath,
+      "type: object\nrequired: [id, nickname]\nproperties:\n  id:\n    type: string\n  nickname:\n    type: string\n",
+      "utf8",
+    );
+
+    const second = await ensureGenerated(specPath, { cacheDir });
+    expect(second).not.toBe(first);
+    const secondPet = await readFile(
+      path.join(second, "schemas", "Pet.ts"),
+      "utf8",
+    );
+    expect(secondPet).toContain("nickname");
+  });
+
   it("publishes the client through the real apical-ts pipeline", async () => {
     const directory = await tempDir();
 
@@ -251,9 +402,26 @@ describe("buildFacade", () => {
     }
   });
 
-  it("serves a fragment as its own text, so split specs still compile", async () => {
+  it("serves a non-OpenAPI fragment as its own text without invoking the generator", async () => {
     const directory = await tempDir();
+    const cacheDir = await tempDir();
     const content = "Pet:\n  type: object\n";
+    const spec = await specFile(directory, content);
+    const generate = vi.fn<GenerateFn>();
+
+    const module = await buildVirtualModule(spec, {
+      cacheDir,
+      generate,
+    });
+
+    expect(module).toBe(`export default ${JSON.stringify(content)};\n`);
+    expect(generate).not.toHaveBeenCalled();
+    expect(await readdir(cacheDir)).toEqual([]);
+  });
+
+  it("serves an empty OpenAPI skeleton as text when no modules are produced", async () => {
+    const directory = await tempDir();
+    const content = "openapi: 3.0.4\ninfo:\n  title: Empty\n";
     const spec = await specFile(directory, content);
 
     const module = await buildVirtualModule(spec, {
@@ -278,7 +446,7 @@ describe("buildFacade", () => {
 
   it("keeps the facade when only schemas were generated", async () => {
     const directory = await tempDir();
-    const spec = await specFile(directory, "components: {}\n");
+    const spec = await specFile(directory, "openapi: 3.0.4\ncomponents: {}\n");
 
     const module = await buildVirtualModule(spec, {
       cacheDir: directory,

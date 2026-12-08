@@ -1,6 +1,30 @@
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 
-import { moduleSpecifier, resolveSpecPath, isSpecId } from "../src/spec.js";
+import {
+  isOpenApiDocument,
+  isOpenApiFile,
+  isSpecId,
+  matchesSpecFilter,
+  moduleSpecifier,
+  resolveSpecPath,
+} from "../src/spec.js";
+
+const temporaryDirectories: string[] = [];
+
+async function tempDir(): Promise<string> {
+  const directory = await mkdtemp(path.join(tmpdir(), "content-mapper-spec-"));
+  temporaryDirectories.push(directory);
+  return directory;
+}
+
+afterEach(async () => {
+  for (const directory of temporaryDirectories.splice(0)) {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 describe("isSpecId", () => {
   it("accepts yaml specifiers", () => {
@@ -14,6 +38,68 @@ describe("isSpecId", () => {
     expect(isSpecId("client/index.ts")).toBe(false);
     // `?raw` asks the bundler for the text of the file, not for the client.
     expect(isSpecId("./petstore.yaml?raw")).toBe(false);
+  });
+});
+
+describe("isOpenApiDocument", () => {
+  it("recognizes OpenAPI 3.x and Swagger 2.0 YAML documents", () => {
+    expect(isOpenApiDocument("openapi: 3.0.4\ninfo:\n  title: Pet\n")).toBe(
+      true,
+    );
+    expect(
+      isOpenApiDocument("---\n# comment\n\"openapi\": '3.1.0' # latest\n"),
+    ).toBe(true);
+    expect(isOpenApiDocument('\uFEFFswagger: "2.0"\ninfo: {}\n')).toBe(true);
+    expect(isOpenApiDocument("info:\n  title: Late\nopenapi: 3.0.3\n")).toBe(
+      true,
+    );
+    expect(isOpenApiDocument('openapi:\n  "3.0.4"\n')).toBe(true);
+    expect(isOpenApiDocument('{"openapi": "3.1.0", "info": {}}')).toBe(true);
+  });
+
+  it("rejects non-OpenAPI YAML files and fragments", () => {
+    expect(isOpenApiDocument("")).toBe(false);
+    expect(isOpenApiDocument("Pet:\n  type: object\n")).toBe(false);
+    expect(isOpenApiDocument("# openapi: 3.0.4\nfoo: bar\n")).toBe(false);
+    expect(isOpenApiDocument("server:\n  openapi: 3.0.4\n")).toBe(false);
+    expect(isOpenApiDocument("openapi:\n  enabled: true\n")).toBe(false);
+    expect(isOpenApiDocument("- item1\n- item2\n")).toBe(false);
+    expect(isOpenApiDocument('{"name": "config"}')).toBe(false);
+  });
+});
+
+describe("isOpenApiFile", () => {
+  it("checks the file on disk and returns false for non-OpenAPI or missing paths", async () => {
+    const dir = await tempDir();
+    const spec = path.join(dir, "petstore.yaml");
+    const config = path.join(dir, "config.yaml");
+    await writeFile(spec, "openapi: 3.0.4\ninfo:\n  title: Pet\n", "utf8");
+    await writeFile(config, "port: 3000\n", "utf8");
+
+    await expect(isOpenApiFile(spec)).resolves.toBe(true);
+    await expect(isOpenApiFile(config)).resolves.toBe(false);
+    await expect(isOpenApiFile(path.join(dir, "missing.yaml"))).resolves.toBe(
+      false,
+    );
+  });
+});
+
+describe("matchesSpecFilter", () => {
+  it("applies include and exclude matchers", () => {
+    expect(matchesSpecFilter("/app/petstore.yaml")).toBe(true);
+    expect(
+      matchesSpecFilter("/app/petstore.openapi.yaml", {
+        include: /\.openapi\.ya?ml$/,
+      }),
+    ).toBe(true);
+    expect(
+      matchesSpecFilter("/app/config.yaml", { include: /\.openapi\.ya?ml$/ }),
+    ).toBe(false);
+    expect(
+      matchesSpecFilter("/app/fixtures/mock.yaml", {
+        exclude: (file) => file.includes("/fixtures/"),
+      }),
+    ).toBe(false);
   });
 });
 
