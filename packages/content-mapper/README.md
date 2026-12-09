@@ -166,13 +166,19 @@ cached revisions for the same spec are pruned automatically when a new revision
 is published, leaving caches for other specs intact.
 
 The cache lives next to the spec rather than in `node_modules` because Node
-refuses to strip types for files under `node_modules`. Add `.apical` to your
-`.gitignore`; `APICAL_CACHE_DIR` moves it somewhere else if the spec directory
-is read only (relative paths resolve from the `tsconfig.json` directory under
-`tsc`, or `baseDir` / `process.cwd()` in bundlers and Node; keep it under a
-directory whose ancestor chain contains `node_modules`, such as
-`./.cache/apical`, because generated files import `zod` and
-`@standard-schema/spec`).
+refuses to strip types for files under `node_modules`. A spec imported from an
+installed package (`node_modules/@acme/api/openapi.yaml`) would put the default
+there, so the cache moves to `<baseDir>/.apical` instead; when `baseDir` sits
+inside `node_modules` too, generation stops with an error naming `cacheDir` and
+`APICAL_CACHE_DIR` rather than writing a cache Node cannot load. An explicit
+`cacheDir` or `APICAL_CACHE_DIR` always wins over both defaults.
+
+Add `.apical` to your `.gitignore`; `APICAL_CACHE_DIR` moves it somewhere else
+if the spec directory is read only (relative paths resolve from the
+`tsconfig.json` directory under `tsc`, or `baseDir` / `process.cwd()` in
+bundlers and Node; keep it under a directory whose ancestor chain contains
+`node_modules`, such as `./.cache/apical`, because generated files import `zod`
+and `@standard-schema/spec`).
 
 Every line of the virtual module is a plain re-export on purpose. A pre-bound
 object (`export default configureOperations(operations, globalConfig)`) reads

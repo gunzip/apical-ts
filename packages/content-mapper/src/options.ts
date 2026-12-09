@@ -1,5 +1,6 @@
-import { sanitizeIdentifier } from "@apical-ts/core-utils";
 import path from "node:path";
+
+import { sanitizeIdentifier } from "./identifier.js";
 
 export type ExtraPropsMode = "strip" | "loose" | "strict";
 
@@ -61,8 +62,9 @@ function isFilePathSource(source: string): boolean {
 /**
  * Infers the named export to import when the user omits `#<export>`.
  *
- * It delegates to `sanitizeIdentifier` from `@apical-ts/core-utils` and then
- * promotes the result to PascalCase, which is exactly how
+ * It delegates to the local `sanitizeIdentifier` (a copy of the helper in the
+ * private `@apical-ts/core-utils` package) and then promotes the result to
+ * PascalCase, which is exactly how
  * `@apical-ts/craft` infers `--format` export names. Reusing that helper keeps
  * the content mapper and the CLI producing identical generated types,
  * including the `Schema` suffix applied to reserved keywords (`class` ->

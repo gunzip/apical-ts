@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -176,6 +176,58 @@ describe("readSpecFile", () => {
     const updated = await readSpecFile(file);
     expect(updated.content).toBe("port: 3000\n");
     expect(documentLooksLikeOpenApi(updated.document)).toBe(false);
+  });
+
+  it("reuses the cached parse while the bytes are unchanged", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "petstore.yaml");
+    await writeFile(file, "openapi: 3.0.4\ninfo:\n  title: Pet\n", "utf8");
+
+    const first = await readSpecFile(file);
+    const second = await readSpecFile(file);
+
+    expect(second).toBe(first);
+    expect(second.document).toBe(first.document);
+    expect(second.content).toBe(first.content);
+  });
+
+  it("re-parses and replaces the cached entry when the content changes", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "petstore.yaml");
+    await writeFile(file, "openapi: 3.0.4\ninfo:\n  title: Pet\n", "utf8");
+    const first = await readSpecFile(file);
+
+    await writeFile(file, "openapi: 3.0.4\ninfo:\n  title: Store\n", "utf8");
+    const second = await readSpecFile(file);
+
+    expect(second).not.toBe(first);
+    expect(second.document).not.toBe(first.document);
+    expect(second.content).toContain("title: Store");
+  });
+
+  it("detects same-size rewrites even when the mtime is restored", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "petstore.yaml");
+    const original = "openapi: 3.0.4\ninfo:\n  title: A\n";
+    const updated = "openapi: 3.0.4\ninfo:\n  title: B\n";
+    const restored = new Date("2024-01-01T00:00:00Z");
+
+    await writeFile(file, original, "utf8");
+    await utimes(file, restored, restored);
+    const first = await readSpecFile(file);
+    expect(first.content).toBe(original);
+
+    await writeFile(file, updated, "utf8");
+    await utimes(file, restored, restored);
+    const stats = await stat(file);
+    // The stale-cache trigger: identical size and mtime, different content.
+    expect(stats.size).toBe(Buffer.byteLength(original));
+    expect(stats.mtimeMs).toBe(first.mtimeMs);
+
+    const second = await readSpecFile(file);
+    expect(second).not.toBe(first);
+    expect(second.content).toBe(updated);
+    expect(second.document).toMatchObject({ info: { title: "B" } });
   });
 
   it("rejects missing files", async () => {

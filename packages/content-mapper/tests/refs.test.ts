@@ -244,6 +244,7 @@ describe("collectSpecInputs", () => {
       true,
     );
     expect(inputs.watchFiles).toEqual([entry, pet, owner]);
+    expect(inputs.watchDirs).toEqual([]);
   });
 
   it("records missing $ref targets without throwing and watches their directory", async () => {
@@ -264,8 +265,10 @@ describe("collectSpecInputs", () => {
         relativePath: "missing.yaml",
       },
     ]);
-    // The directory is watched so creating the file invalidates the build.
-    expect(inputs.watchFiles).toEqual([entry, dir]);
+    // Only existing files go in `watchFiles`; the directory is watched so
+    // creating the file later invalidates the build.
+    expect(inputs.watchFiles).toEqual([entry]);
+    expect(inputs.watchDirs).toEqual([dir]);
   });
 
   it("watches the nearest existing directory above a missing target", async () => {
@@ -298,8 +301,9 @@ describe("collectSpecInputs", () => {
     expect(inputs.referencedFiles.every((file) => file.content === null)).toBe(
       true,
     );
-    // Existing directories are watched once each, appended after the entry file.
-    expect(inputs.watchFiles).toEqual([entry, path.join(dir, "schemas"), dir]);
+    // Existing directories are watched once each, in discovery order.
+    expect(inputs.watchFiles).toEqual([entry]);
+    expect(inputs.watchDirs).toEqual([path.join(dir, "schemas"), dir]);
   });
 
   it("reuses a preloaded entry document", async () => {
@@ -327,5 +331,6 @@ describe("collectSpecInputs", () => {
       fromDocument.referencedFiles.map((file) => file.relativePath),
     ).toEqual(["pet.yaml"]);
     expect(fromDocument.watchFiles).toEqual([entry, pet]);
+    expect(fromDocument.watchDirs).toEqual([]);
   });
 });

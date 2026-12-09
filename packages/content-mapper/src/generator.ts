@@ -23,7 +23,11 @@ import {
   type NormalizedGeneratorOptions,
   type StringFormatOverride,
 } from "./options.js";
-import { collectSpecInputs, type SpecFileEntry } from "./refs.js";
+import {
+  collectSpecInputs,
+  type SpecFileEntry,
+  type SpecInputs,
+} from "./refs.js";
 import {
   documentLooksLikeOpenApi,
   moduleSpecifier,
@@ -50,10 +54,27 @@ const HASH_RECOVER_LOCK_PATTERN = /^[a-f0-9]{16}\.recover-lock$/;
 const CACHE_ENTRY_PATTERN = /^[a-f0-9]{16}$/;
 /** Reader leases live beside the cache entries; their names never match CACHE_ENTRY_PATTERN. */
 const READERS_DIR = ".readers";
-const READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)$/;
+/** One lease per (scope, pid, revision): `<scope>.<pid>.<cacheName>`. */
+const READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)\.([a-f0-9]{16})$/;
+/** Leases written by an earlier, one-per-scope layout, cleaned up when stale. */
+const LEGACY_READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)$/;
+/**
+ * Upper bound on how long a lease keeps a revision alive. A lease that stops
+ * being refreshed (the owning process exited or stopped reading it) expires,
+ * so an abandoned revision is pruned instead of leaking forever.
+ */
+export const LEASE_TTL_MS = 10 * 60 * 1000;
+/**
+ * Refreshing at half the TTL keeps the lease valid while the process is still
+ * using the revision, without rewriting the file on every hit.
+ */
+const LEASE_REFRESH_MS = LEASE_TTL_MS / 2;
+/** Serializes lease scans, pinning and pruning for one cache root. */
+const PRUNE_LOCK_DIR = ".prune-lock";
 const DEFAULT_PRUNE_GRACE_MS = 60_000;
 const RECOVER_WAIT_MS = 20;
 const RECOVER_MAX_WAIT_ATTEMPTS = 50;
+const PRUNE_LOCK_MAX_WAIT_ATTEMPTS = RECOVER_MAX_WAIT_ATTEMPTS;
 /** A spec edited (or regenerated) while we generate is retried this many times. */
 const MAX_GENERATION_ATTEMPTS = 3;
 
@@ -82,7 +103,16 @@ export type GenerateFn = (options: GenerateInput) => Promise<unknown>;
 
 export interface VirtualModuleResult {
   code: string;
+  /**
+   * Existing local files whose change invalidates the build: the entry spec
+   * plus every resolved `$ref` target.
+   */
   watchFiles: string[];
+  /**
+   * Nearest existing directories of `$ref` targets that do not exist yet, so
+   * creating one invalidates the build.
+   */
+  watchDirs: string[];
 }
 
 export interface EnsureGeneratedOptions extends GeneratorOptions {
@@ -105,14 +135,20 @@ export interface VirtualModuleOptions extends EnsureGeneratedOptions {
 
 const require = createRequire(import.meta.url);
 
-/** One generation per output directory, shared by every concurrent caller. */
-const inFlight = new Map<string, Promise<string>>();
+/**
+ * One generation per output directory, shared by every concurrent caller.
+ *
+ * The stored value is only used for its settlement: a caller waiting on it
+ * does not trust the resolved directory, because the shared run may have
+ * retried under a key derived from a newer spec revision.
+ */
+const inFlight = new Map<string, Promise<unknown>>();
 
 /**
- * Reader leases this process already wrote, keyed by (spec, options) scope, so
- * repeat calls do not rewrite the same file.
+ * Reader leases this process already wrote, keyed by
+ * (cacheRoot, scope, cacheName), so repeat calls do not rewrite the file.
  */
-const activeLeases = new Map<string, string>();
+const activeLeases = new Set<string>();
 
 const stdoutSuppressed = new AsyncLocalStorage<boolean>();
 let suppressing = 0;
@@ -292,14 +328,43 @@ export function cacheKey(
   return hash.digest("hex").slice(0, 16);
 }
 
+/** True when any path segment is exactly `node_modules`, on either separator style. */
+function hasNodeModulesSegment(target: string): boolean {
+  return target.split(/[\\/]/).some((segment) => segment === "node_modules");
+}
+
+/**
+ * Cache root for `specPath` when the caller passes no explicit `cacheDir`.
+ *
+ * The default sits next to the spec, but a spec imported from an installed
+ * package lives under `node_modules`, where Node refuses to strip types. In
+ * that case the cache moves under `baseDir` instead; if that is inside
+ * `node_modules` too, the caller has to choose a directory. `APICAL_CACHE_DIR`
+ * always wins and is never rewritten.
+ */
 export function defaultCacheRoot(
   specPath: string,
   baseDir: string = process.cwd(),
 ): string {
+  const resolvedBaseDir = path.resolve(baseDir);
   const override = process.env[CACHE_DIR_ENV];
-  return override
-    ? path.resolve(baseDir, override)
-    : path.join(path.dirname(specPath), ".apical");
+  if (override) {
+    return path.resolve(resolvedBaseDir, override);
+  }
+
+  const besideSpec = path.join(path.resolve(path.dirname(specPath)), ".apical");
+  if (!hasNodeModulesSegment(besideSpec)) {
+    return besideSpec;
+  }
+
+  const fallback = path.join(resolvedBaseDir, ".apical");
+  if (!hasNodeModulesSegment(fallback)) {
+    return fallback;
+  }
+
+  throw new Error(
+    `Cannot place the generated cache for ${path.resolve(specPath)}: the spec lives under node_modules and the base directory (${resolvedBaseDir}) does too, where Node refuses to strip types. Set cacheDir (or the APICAL_CACHE_DIR environment variable) to a directory outside node_modules.`,
+  );
 }
 
 /**
@@ -352,7 +417,7 @@ async function removeStaleStaging(
 ): Promise<void> {
   const now = Date.now();
   for (const entry of await readdir(cacheRoot)) {
-    if (HASH_RECOVER_LOCK_PATTERN.test(entry)) {
+    if (HASH_RECOVER_LOCK_PATTERN.test(entry) || entry === PRUNE_LOCK_DIR) {
       const lockDir = path.join(cacheRoot, entry);
       if (await isRecoverLockStale(lockDir)) {
         await rm(lockDir, { recursive: true, force: true });
@@ -480,35 +545,72 @@ function readerScope(resolvedSpec: string, optionsKey: string): string {
 /**
  * Records that this process is using `cacheName` for `scope`.
  *
- * Other processes read these leases before pruning, so a cache that was just
- * handed to us is not deleted while we are still reading it. Best-effort: a
- * missing lease only weakens pruning, it never breaks generation.
+ * One lease file per (scope, pid, revision), so pinning a newer revision does
+ * not mark the previous one unpinned while this process may still serve it.
+ * Other processes read these leases before pruning. Best-effort: a missing
+ * lease only weakens pruning, it never breaks generation.
  */
 async function pinCacheEntry(
   cacheRoot: string,
   scope: string,
   cacheName: string,
 ): Promise<void> {
-  if (activeLeases.get(scope) === cacheName) {
-    return;
+  const readersDir = path.join(cacheRoot, READERS_DIR);
+  const leasePath = path.join(
+    readersDir,
+    `${scope}.${process.pid}.${cacheName}`,
+  );
+  const leaseKey = `${cacheRoot}\0${scope}\0${cacheName}`;
+  if (activeLeases.has(leaseKey)) {
+    try {
+      const info = await stat(leasePath);
+      if (Date.now() - info.mtimeMs < LEASE_REFRESH_MS) {
+        return;
+      }
+    } catch {
+      // Lease vanished (or was never written): rewrite it below.
+    }
   }
   try {
-    const readersDir = path.join(cacheRoot, READERS_DIR);
     await mkdir(readersDir, { recursive: true });
-    await writeFile(
-      path.join(readersDir, `${scope}.${process.pid}`),
-      cacheName,
-      "utf8",
-    );
-    activeLeases.set(scope, cacheName);
+    await writeFile(leasePath, "", "utf8");
+    activeLeases.add(leaseKey);
   } catch {
     // Best-effort, as documented above.
   }
 }
 
 /**
- * Cache names another live process is still reading. Leases owned by dead PIDs
- * are removed so the directory does not grow without bound.
+ * Deletes `leasePath` when `pid` is gone or the lease outlived `LEASE_TTL_MS`.
+ * Returns whether the lease is still valid afterwards.
+ */
+async function removeIfStaleLease(
+  leasePath: string,
+  pid: number,
+  checkAlive: (pid: number) => boolean,
+): Promise<boolean> {
+  let expired = false;
+  try {
+    const info = await stat(leasePath);
+    expired = Date.now() - info.mtimeMs >= LEASE_TTL_MS;
+  } catch {
+    return false;
+  }
+  if (checkAlive(pid) && !expired) {
+    return true;
+  }
+  try {
+    await rm(leasePath, { force: true });
+  } catch {
+    // Another process may have removed it first.
+  }
+  return false;
+}
+
+/**
+ * Cache names another live process is still reading. Leases whose owner is
+ * gone or that outlived their lifetime are removed so the directory does not
+ * grow without bound and abandoned revisions become prunable again.
  */
 async function collectPinnedCacheNames(
   cacheRoot: string,
@@ -524,31 +626,120 @@ async function collectPinnedCacheNames(
   }
 
   for (const entry of entries) {
-    const match = READER_LEASE_PATTERN.exec(entry);
-    if (!match) {
-      continue;
-    }
     const leasePath = path.join(readersDir, entry);
-    const pid = Number(match[2]);
-    if (!Number.isInteger(pid) || pid <= 0 || !checkAlive(pid)) {
-      try {
-        await rm(leasePath, { force: true });
-      } catch {
-        // Another process may have removed it first.
+    const current = READER_LEASE_PATTERN.exec(entry);
+    if (current) {
+      const pid = Number(current[2]);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        continue;
+      }
+      if (await removeIfStaleLease(leasePath, pid, checkAlive)) {
+        pinned.add(current[3]!);
       }
       continue;
     }
-    try {
-      const cacheName = (await readFile(leasePath, "utf8")).trim();
-      if (CACHE_ENTRY_PATTERN.test(cacheName)) {
-        pinned.add(cacheName);
+
+    // Leases from the earlier one-per-scope layout cannot name a revision, so
+    // they are never pinned; drop them once they are clearly stale.
+    const legacy = LEGACY_READER_LEASE_PATTERN.exec(entry);
+    if (legacy) {
+      const pid = Number(legacy[2]);
+      if (Number.isInteger(pid) && pid > 0) {
+        await removeIfStaleLease(leasePath, pid, checkAlive);
       }
-    } catch {
-      // The owning process removed or replaced its lease mid-scan.
     }
   }
 
   return pinned;
+}
+
+/**
+ * Acquires the per-cache-root lock that serializes lease scans, pinning and
+ * pruning. Returns the release function, or `undefined` when the lock stayed
+ * busy for the whole retry budget.
+ */
+async function acquirePruneLock(
+  cacheRoot: string,
+): Promise<(() => Promise<void>) | undefined> {
+  const lockDir = path.join(cacheRoot, PRUNE_LOCK_DIR);
+  try {
+    await mkdir(cacheRoot, { recursive: true });
+  } catch {
+    return undefined;
+  }
+  for (let attempt = 0; attempt < PRUNE_LOCK_MAX_WAIT_ATTEMPTS; attempt += 1) {
+    try {
+      await mkdir(lockDir);
+      return async () => {
+        await rm(lockDir, { recursive: true, force: true });
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        return undefined;
+      }
+      if (await isRecoverLockStale(lockDir)) {
+        await rm(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      await delay(RECOVER_WAIT_MS);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Pins `cacheName` for `scope` while holding the cache-root lock, re-checking
+ * `.complete` first so a revision pruned between the caller's existence check
+ * and the pin is never returned. Returns `false` when that happened.
+ */
+async function pinVerifiedCacheEntry(
+  cacheRoot: string,
+  scope: string,
+  cacheName: string,
+  outDir: string,
+): Promise<boolean> {
+  const completeMarker = path.join(outDir, ".complete");
+  const release = await acquirePruneLock(cacheRoot);
+  if (!release) {
+    // Availability over strictness: a failed import is worse than a late
+    // prune, so pin anyway and skip pruning for this call.
+    await pinCacheEntry(cacheRoot, scope, cacheName);
+    return exists(completeMarker);
+  }
+  try {
+    if (!(await exists(completeMarker))) {
+      return false;
+    }
+    if (!(await completionMarkerMatchesKey(completeMarker, cacheName))) {
+      // The directory name is the cache key, so a marker naming another key
+      // means this revision is corrupt: serving it would hand callers content
+      // generated from inputs they never saw.
+      await rm(outDir, { recursive: true, force: true });
+      return false;
+    }
+    await pinCacheEntry(cacheRoot, scope, cacheName);
+    return true;
+  } finally {
+    await release();
+  }
+}
+
+async function completionMarkerMatchesKey(
+  markerPath: string,
+  cacheName: string,
+): Promise<boolean> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(markerPath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) {
+      return true;
+    }
+    const key = Reflect.get(parsed, "key");
+    // Markers written before the key was recorded only prove the directory
+    // finished generating, which is all earlier versions relied on.
+    return typeof key !== "string" || key === cacheName;
+  } catch {
+    return true;
+  }
 }
 
 async function pruneOldCaches(
@@ -608,21 +799,80 @@ async function pruneOldCaches(
   }
 }
 
-async function generateInto(
+/** Outcome of one generation attempt. `published: false` means the inputs moved. */
+type GenerationOutcome =
+  | { inputs: SpecInputs; published: true }
+  | { inputs: SpecInputs; published: false };
+
+/**
+ * Pins `cacheName` and prunes superseded revisions while holding the
+ * cache-root lock, so a concurrent pruner cannot delete the revision between
+ * the pin and the first read.
+ */
+async function pinAndPrune(
+  cacheRoot: string,
+  scope: string,
+  cacheName: string,
+  specPath: string,
+  optionsKey: string,
+  createdAt: number,
+  pruneGraceMs: number,
+  checkAlive: (pid: number) => boolean,
+): Promise<void> {
+  const release = await acquirePruneLock(cacheRoot);
+  if (!release) {
+    // Availability over strictness: failing an import is worse than a late
+    // prune, so pin anyway and skip pruning for this call.
+    await pinCacheEntry(cacheRoot, scope, cacheName);
+    return;
+  }
+  try {
+    await pinCacheEntry(cacheRoot, scope, cacheName);
+    const pinned = await collectPinnedCacheNames(cacheRoot, checkAlive);
+    await pruneOldCaches(
+      cacheRoot,
+      cacheName,
+      specPath,
+      optionsKey,
+      createdAt,
+      pruneGraceMs,
+      pinned,
+    );
+  } finally {
+    await release();
+  }
+}
+
+/**
+ * Generates `inputs` into `staging`, then publishes only after the inputs on
+ * disk still match `key`.
+ *
+ * The check runs after `generate()` because apical-ts re-reads the spec and
+ * its `$ref` files from disk: a file edited mid-generation would otherwise
+ * publish revision B's output under revision A's key. Writing `.complete`,
+ * publishing and pinning all happen only for a verified key.
+ */
+async function generateAndPublish(
   outDir: string,
   specPath: string,
+  key: string,
+  inputs: SpecInputs,
   generate: GenerateFn,
   checkAlive: (pid: number) => boolean,
   generatorOptions: NormalizedGeneratorOptions | undefined,
   pruneGraceMs: number,
-  pin: () => Promise<void>,
-): Promise<string> {
+  scope: string,
+): Promise<GenerationOutcome> {
   const cacheRoot = path.dirname(outDir);
   await mkdir(cacheRoot, { recursive: true });
   await removeStaleStaging(cacheRoot, checkAlive);
 
   if (await exists(path.join(outDir, ".complete"))) {
-    return outDir;
+    // Another caller published this revision while we were queued. Pin it and
+    // return only if it is still there under the lock.
+    if (await pinVerifiedCacheEntry(cacheRoot, scope, key, outDir)) {
+      return { inputs, published: true };
+    }
   }
 
   // Measured before generating: a slow run that started earlier therefore
@@ -643,40 +893,65 @@ async function generateInto(
         : {}),
     };
     await generate(generateInput);
+
+    const recheck = await collectSpecInputs(specPath);
+    const recheckedKey = cacheKey(
+      recheck.entryContent,
+      craftVersion(),
+      recheck.referencedFiles,
+      generatorOptions,
+      specPath,
+    );
+    if (recheckedKey !== key) {
+      await rm(staging, { recursive: true, force: true });
+      return { inputs: recheck, published: false };
+    }
+
     const optionsKey = optionsFingerprint(generatorOptions);
     await writeFile(
       path.join(staging, ".complete"),
-      JSON.stringify({ createdAt, options: optionsKey, spec: specPath }),
+      JSON.stringify({ createdAt, key, options: optionsKey, spec: specPath }),
       "utf8",
     );
     await publishStaging(staging, outDir);
-    // Refresh our lease before pruning so the revision we just published
-    // replaces any older revision this process pinned for the same scope.
-    await pin();
-    const pinned = await collectPinnedCacheNames(cacheRoot, checkAlive);
-    await pruneOldCaches(
+    await pinAndPrune(
       cacheRoot,
-      path.basename(outDir),
+      scope,
+      key,
       specPath,
       optionsKey,
       createdAt,
       pruneGraceMs,
-      pinned,
+      checkAlive,
     );
+    return { inputs: recheck, published: true };
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
+}
 
-  return outDir;
+/** Raised when the spec keeps moving under the generator. */
+function inputsKeptChanging(resolvedSpec: string): Error {
+  return new Error(
+    `Inputs for ${resolvedSpec} kept changing while generating; gave up after ${MAX_GENERATION_ATTEMPTS} attempts. Stop whichever process is rewriting the spec or its $ref files and retry.`,
+  );
+}
+
+interface EnsuredGeneration {
+  /** Directory holding the published revision's client and schemas. */
+  outDir: string;
+  /** Entry bytes of the snapshot the returned revision was verified against. */
+  entryContent: Buffer;
+  watchFiles: string[];
+  watchDirs: string[];
 }
 
 async function ensureGeneratedForInputs(
   specPath: string,
-  content: Buffer,
-  referencedFiles: ReadonlyArray<SpecFileEntry>,
+  initialInputs: SpecInputs,
   options: EnsureGeneratedOptions = {},
-): Promise<string> {
+): Promise<EnsuredGeneration> {
   const resolvedSpec = path.resolve(specPath);
   const normalizedOptions = normalizeGeneratorOptions(options, options.baseDir);
   const cacheRoot = options.cacheDir
@@ -688,67 +963,79 @@ async function ensureGeneratedForInputs(
   const optionsKey = optionsFingerprint(normalizedOptions);
   const scope = readerScope(resolvedSpec, optionsKey);
 
-  let key = cacheKey(
-    content,
-    craftVersion(),
-    referencedFiles,
-    normalizedOptions,
-    resolvedSpec,
-  );
+  let inputs = initialInputs;
+  let attempts = 0;
 
-  for (let attempt = 1; ; attempt += 1) {
+  for (;;) {
+    const key = cacheKey(
+      inputs.entryContent,
+      craftVersion(),
+      inputs.referencedFiles,
+      normalizedOptions,
+      resolvedSpec,
+    );
     const outDir = path.join(cacheRoot, key);
-    const pin = () => pinCacheEntry(cacheRoot, scope, key);
 
     if (await exists(path.join(outDir, ".complete"))) {
-      await pin();
-      return outDir;
+      if (await pinVerifiedCacheEntry(cacheRoot, scope, key, outDir)) {
+        return {
+          outDir,
+          entryContent: inputs.entryContent,
+          watchFiles: inputs.watchFiles,
+          watchDirs: inputs.watchDirs,
+        };
+      }
+      // `.complete` vanished while we waited for the lock: another process
+      // pruned this revision, so fall through and rebuild it.
     }
 
     const running = inFlight.get(outDir);
     if (running) {
-      await pin();
-      return running;
+      // Wait for the shared run, then re-derive the key from a fresh snapshot.
+      // The shared run may have retried under a different revision, so its
+      // directory cannot be returned without checking it against ours.
+      await running;
+      attempts += 1;
+      if (attempts > MAX_GENERATION_ATTEMPTS) {
+        throw inputsKeptChanging(resolvedSpec);
+      }
+      inputs = await collectSpecInputs(resolvedSpec);
+      continue;
     }
 
-    const task = generateInto(
+    attempts += 1;
+    const task = generateAndPublish(
       outDir,
       resolvedSpec,
+      key,
+      inputs,
       generate,
       checkAlive,
       normalizedOptions,
       pruneGraceMs,
-      pin,
+      scope,
     );
     inFlight.set(outDir, task);
+    let outcome: GenerationOutcome;
     try {
-      await task;
+      outcome = await task;
     } finally {
       inFlight.delete(outDir);
     }
 
-    // apical-ts re-reads the spec and its `$ref` files from disk, so a file
-    // edited mid-generation would otherwise publish revision B's output under
-    // revision A's key. Re-collect from disk and retry under the fresh key.
-    const recheck = await collectSpecInputs(resolvedSpec);
-    const recheckedKey = cacheKey(
-      recheck.entryContent,
-      craftVersion(),
-      recheck.referencedFiles,
-      normalizedOptions,
-      resolvedSpec,
-    );
-    if (recheckedKey === key) {
-      await pin();
-      return outDir;
+    if (outcome.published) {
+      return {
+        outDir,
+        entryContent: outcome.inputs.entryContent,
+        watchFiles: outcome.inputs.watchFiles,
+        watchDirs: outcome.inputs.watchDirs,
+      };
     }
 
-    if (attempt >= MAX_GENERATION_ATTEMPTS) {
-      throw new Error(
-        `Inputs for ${resolvedSpec} kept changing while generating; gave up after ${MAX_GENERATION_ATTEMPTS} attempts. Stop whichever process is rewriting the spec or its $ref files and retry.`,
-      );
+    if (attempts >= MAX_GENERATION_ATTEMPTS) {
+      throw inputsKeptChanging(resolvedSpec);
     }
-    key = recheckedKey;
+    inputs = outcome.inputs;
   }
 }
 
@@ -761,14 +1048,13 @@ export async function ensureGenerated(
   options: EnsureGeneratedOptions = {},
 ): Promise<string> {
   const resolvedSpec = path.resolve(specPath);
-  const { entryContent, referencedFiles } =
-    await collectSpecInputs(resolvedSpec);
-  return ensureGeneratedForInputs(
+  const inputs = await collectSpecInputs(resolvedSpec);
+  const { outDir } = await ensureGeneratedForInputs(
     resolvedSpec,
-    entryContent,
-    referencedFiles,
+    inputs,
     options,
   );
+  return outDir;
 }
 
 interface FacadeTarget {
@@ -870,17 +1156,22 @@ function facadeSpecifier(
   target: string,
   urlSpecifiers: boolean,
 ): string {
-  if (!urlSpecifiers) {
+  const specifier = moduleSpecifier(specPath, target, { url: urlSpecifiers });
+  // Only the emitted value matters: an ancestor directory holding `#` or `?`
+  // never appears in the relative specifier. `moduleSpecifier` already
+  // percent-encodes, and returns a `file:` URL for cross-drive Windows targets,
+  // so the literal-path check applies to plain relative paths only.
+  if (!urlSpecifiers && !specifier.startsWith("file:")) {
     if (
-      URL_SPECIAL_CHARACTER_PATTERN.test(target) ||
-      CONTROL_CHARACTER_PATTERN.test(target)
+      URL_SPECIAL_CHARACTER_PATTERN.test(specifier) ||
+      CONTROL_CHARACTER_PATTERN.test(specifier)
     ) {
       throw new Error(
-        `Cannot emit a module specifier for ${target}: "#", "?" and control characters are URL syntax, not literal path characters. Use a cacheDir without URL-special characters, or enable urlSpecifiers when the resolver treats specifiers as URLs.`,
+        `Cannot emit a module specifier for ${target}: "${specifier}" contains "#", "?" or control characters, which bundlers read as URL syntax rather than literal path characters. Use a cacheDir without URL-special characters, or enable urlSpecifiers when the resolver treats specifiers as URLs.`,
       );
     }
   }
-  return moduleSpecifier(specPath, target, { url: urlSpecifiers });
+  return specifier;
 }
 
 /**
@@ -1011,25 +1302,29 @@ export async function buildVirtualModuleWithDeps(
     return {
       code: buildTextModule(entry.content),
       watchFiles: [resolvedEntry],
+      watchDirs: [],
     };
   }
 
-  const { entryContent, referencedFiles, watchFiles } = await collectSpecInputs(
+  const inputs = await collectSpecInputs(
     resolvedEntry,
     Buffer.from(entry.content),
     entry.document,
   );
-  const outDir = await ensureGeneratedForInputs(
+  // Watch data comes from the snapshot the published revision was verified
+  // against, not from `inputs`: a retry may have picked up newer files.
+  const ensured = await ensureGeneratedForInputs(
     resolvedEntry,
-    entryContent,
-    referencedFiles,
+    inputs,
     options,
   );
+  const { outDir, watchFiles, watchDirs } = ensured;
   const modules = await producedModules(outDir);
   if (!modules.client && !modules.schemas) {
     return {
-      code: buildTextModule(entry.content),
+      code: buildTextModule(ensured.entryContent.toString("utf8")),
       watchFiles,
+      watchDirs,
     };
   }
   return {
@@ -1040,6 +1335,7 @@ export async function buildVirtualModuleWithDeps(
       urlSpecifiers: options.urlSpecifiers === true,
     }),
     watchFiles,
+    watchDirs,
   };
 }
 

@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -128,6 +129,65 @@ function getWatchFileHook(
   return undefined;
 }
 
+/**
+ * The generator reports `watchDirs` separately, but older revisions folded
+ * directories into `watchFiles`. Accept both shapes so the plugin works either
+ * way.
+ */
+type VirtualModuleBuild = Awaited<
+  ReturnType<typeof buildVirtualModuleWithDeps>
+> & { watchDirs?: string[] };
+
+async function isDirectory(candidate: string): Promise<boolean> {
+  try {
+    return (await stat(candidate)).isDirectory();
+  } catch {
+    // Vanished between collection and stat: keep watching it as a file.
+    return false;
+  }
+}
+
+/**
+ * esbuild only re-runs a `load` hook for paths in `watchFiles`; a directory
+ * belongs in `watchDirs` so that creating a new entry inside it (for example a
+ * previously missing `$ref` target) invalidates the build.
+ */
+async function partitionWatchPaths(
+  watchFiles: readonly string[],
+  watchDirs: readonly string[],
+): Promise<{ watchDirs: string[]; watchFiles: string[] }> {
+  const directories: string[] = [];
+  const files: string[] = [];
+  const seen = new Set<string>();
+  const addDirectory = (directory: string) => {
+    if (!seen.has(directory)) {
+      seen.add(directory);
+      directories.push(directory);
+    }
+  };
+
+  for (const directory of watchDirs) {
+    addDirectory(directory);
+  }
+  for (const candidate of watchFiles) {
+    if (await isDirectory(candidate)) {
+      addDirectory(candidate);
+    } else {
+      files.push(candidate);
+    }
+  }
+
+  return { watchDirs: directories, watchFiles: files };
+}
+
+/** Every path worth watching, in collection order, without duplicates. */
+function uniqueWatchPaths(
+  watchFiles: readonly string[],
+  watchDirs: readonly string[],
+): string[] {
+  return [...new Set([...watchFiles, ...watchDirs])];
+}
+
 async function loadOpenApiModule(
   specPath: string,
   options: PluginOptions,
@@ -135,15 +195,21 @@ async function loadOpenApiModule(
   contents: string;
   loader: "ts";
   resolveDir: string;
+  watchDirs: string[];
   watchFiles: string[];
 }> {
-  const { code, watchFiles } = await withStdoutSuppressed(() =>
+  const build: VirtualModuleBuild = await withStdoutSuppressed(() =>
     buildVirtualModuleWithDeps(specPath, toEnsureGeneratedOptions(options)),
   );
+  const { watchDirs, watchFiles } = await partitionWatchPaths(
+    build.watchFiles,
+    build.watchDirs ?? [],
+  );
   return {
-    contents: code,
+    contents: build.code,
     loader: "ts" as const,
     resolveDir: path.dirname(specPath),
+    watchDirs,
     watchFiles,
   };
 }
@@ -237,19 +303,24 @@ export function apicalOasRollup(options: PluginOptions = {}): RollupPluginLike {
       ) {
         return null;
       }
-      const { code, watchFiles } = await withStdoutSuppressed(() =>
+      const build: VirtualModuleBuild = await withStdoutSuppressed(() =>
         buildVirtualModuleWithDeps(id, toEnsureGeneratedOptions(options)),
       );
       const addWatchFile = getWatchFileHook(this);
       if (addWatchFile) {
         const resolvedFile = path.resolve(id);
-        for (const dep of watchFiles) {
+        // Rollup accepts directories here, so files and directories share one
+        // deduplicated list.
+        for (const dep of uniqueWatchPaths(
+          build.watchFiles,
+          build.watchDirs ?? [],
+        )) {
           if (dep !== resolvedFile) {
             addWatchFile(dep);
           }
         }
       }
-      return { code, map: null, moduleSideEffects: false };
+      return { code: build.code, map: null, moduleSideEffects: false };
     },
     name: "apical-oas",
     async resolveId(source, importer) {

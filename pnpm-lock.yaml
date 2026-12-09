@@ -503,9 +503,6 @@ importers:
 
   packages/content-mapper:
     dependencies:
-      '@apical-ts/core-utils':
-        specifier: workspace:^
-        version: link:../core-utils
       '@apical-ts/craft':
         specifier: workspace:^
         version: link:../../apps/craft
@@ -519,6 +516,9 @@ importers:
         specifier: ^4.0.0
         version: 4.6.7
     devDependencies:
+      '@apical-ts/core-utils':
+        specifier: workspace:^
+        version: link:../core-utils
       '@tsconfig/node24':
         specifier: 'catalog:'
         version: 24.0.5

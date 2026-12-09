@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,16 +11,19 @@ vi.mock("../src/generator.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/generator.js")>();
   return {
     ...actual,
-    buildVirtualModuleWithDeps: async (
-      specPath: string,
-      options?: Parameters<typeof actual.buildVirtualModuleWithDeps>[1],
-    ) => {
-      pluginMocks.onBuild?.();
-      return actual.buildVirtualModuleWithDeps(specPath, options);
-    },
+    buildVirtualModuleWithDeps: vi.fn(
+      async (
+        specPath: string,
+        options?: Parameters<typeof actual.buildVirtualModuleWithDeps>[1],
+      ) => {
+        pluginMocks.onBuild?.();
+        return actual.buildVirtualModuleWithDeps(specPath, options);
+      },
+    ),
   };
 });
 
+import { buildVirtualModuleWithDeps } from "../src/generator.js";
 import {
   apicalOas,
   apicalOasRollup,
@@ -33,8 +36,13 @@ interface LoadResult {
   contents: string;
   loader: string;
   resolveDir: string;
+  watchDirs: string[];
   watchFiles: string[];
 }
+
+type BuildResult = Awaited<ReturnType<typeof buildVirtualModuleWithDeps>> & {
+  watchDirs?: string[];
+};
 
 interface ResolveResult {
   namespace?: string;
@@ -231,8 +239,39 @@ describe("apicalOas (esbuild)", () => {
     expect(result.loader).toBe("ts");
     expect(result.resolveDir).toBe(cacheDir);
     expect(result.watchFiles).toEqual([entryFile, schemaFile]);
+    expect(result.watchDirs).toEqual([]);
     expect(result.contents).toContain("client/index.ts");
     expect(result.contents).toContain("schemas/index.ts");
+  });
+
+  it("forwards directories in the watch list as watchDirs, not watchFiles", async () => {
+    const plugin = setupEsbuild();
+    const entryFile = path.join(cacheDir, "api.yaml");
+    const watchFileDir = await mkdtemp(path.join(tmpdir(), "cm-watch-file-"));
+    const watchDir = await mkdtemp(path.join(tmpdir(), "cm-watch-dir-"));
+    const vanishedFile = path.join(cacheDir, "not-yet", "thing.yaml");
+    try {
+      await writeFile(entryFile, "openapi: 3.0.4\n", "utf8");
+      vi.mocked(buildVirtualModuleWithDeps).mockResolvedValueOnce({
+        code: 'export * from "./schemas/index.js";',
+        watchDirs: [watchDir],
+        watchFiles: [entryFile, watchFileDir, vanishedFile],
+      } as BuildResult);
+
+      const result = (await plugin.load!({
+        namespace: "apical-oas",
+        path: entryFile,
+      })) as LoadResult;
+
+      // A directory reachable from `watchFiles` must move to `watchDirs`, and
+      // paths that cannot be stat'ed stay files so a creation is still noticed.
+      expect(result.watchFiles).toEqual([entryFile, vanishedFile]);
+      expect(result.watchDirs).toEqual([watchDir, watchFileDir]);
+      expect(result.contents).toContain("schemas/index.js");
+    } finally {
+      await rm(watchFileDir, { recursive: true, force: true });
+      await rm(watchDir, { recursive: true, force: true });
+    }
   });
 
   it("loads OpenAPI specs resolved into the file namespace (e.g. tsconfig paths) and leaves non-OpenAPI files alone", async () => {
@@ -341,6 +380,27 @@ describe("apicalOasRollup (vite, rollup)", () => {
 
     await expect(plugin.load(configPath)).resolves.toBeNull();
     await expect(plugin.load("/app/src/main.ts")).resolves.toBeNull();
+  });
+
+  it("registers $ref files and directories with addWatchFile", async () => {
+    const plugin = apicalOasRollup();
+    const entryFile = path.join(cacheDir, "api.yaml");
+    const schemaFile = path.join(cacheDir, "thing.yaml");
+    const missingDir = path.join(cacheDir, "future");
+    await writeFile(entryFile, "openapi: 3.0.4\n", "utf8");
+    await writeFile(schemaFile, "type: object\n", "utf8");
+    await mkdir(missingDir, { recursive: true });
+    vi.mocked(buildVirtualModuleWithDeps).mockResolvedValueOnce({
+      code: 'export * from "./schemas/index.js";',
+      watchDirs: [missingDir],
+      watchFiles: [entryFile, schemaFile, schemaFile, missingDir],
+    } as BuildResult);
+
+    const addWatchFile = vi.fn();
+    const loaded = await plugin.load.call({ addWatchFile }, entryFile);
+
+    expect(loaded?.moduleSideEffects).toBe(false);
+    expect(addWatchFile.mock.calls).toEqual([[schemaFile], [missingDir]]);
   });
 
   it("serves TypeScript for spec ids, so a host build must transform it", async () => {

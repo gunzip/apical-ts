@@ -22,11 +22,15 @@ export interface SpecInputs {
    */
   referencedFiles: SpecFileEntry[];
   /**
-   * Existing local files involved in generation (entry + referenced files),
-   * followed by the nearest existing directory of any missing `$ref` target, so
-   * creating it invalidates the build.
+   * Existing local files involved in generation (entry + referenced files).
+   * Bundlers watch these directly.
    */
   watchFiles: string[];
+  /**
+   * Nearest existing directory of each missing `$ref` target. Watching the
+   * directory is what makes creating the missing file invalidate the build.
+   */
+  watchDirs: string[];
 }
 
 const REMOTE_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
@@ -191,7 +195,7 @@ export async function collectSpecInputs(
   ];
   const referencedFiles: SpecFileEntry[] = [];
   const watchFiles: string[] = [resolvedEntry];
-  const missingDirectories: string[] = [];
+  const watchDirs: string[] = [];
 
   while (queue.length > 0) {
     const current = queue.shift()!;
@@ -228,16 +232,10 @@ export async function collectSpecInputs(
           relativePath,
         });
         const directory = await nearestExistingDirectory(target);
-        if (directory && !missingDirectories.includes(directory)) {
-          missingDirectories.push(directory);
+        if (directory && !watchDirs.includes(directory)) {
+          watchDirs.push(directory);
         }
       }
-    }
-  }
-
-  for (const directory of missingDirectories) {
-    if (!watchFiles.includes(directory)) {
-      watchFiles.push(directory);
     }
   }
 
@@ -249,5 +247,5 @@ export async function collectSpecInputs(
         : 0,
   );
 
-  return { entryContent, referencedFiles, watchFiles };
+  return { entryContent, referencedFiles, watchFiles, watchDirs };
 }

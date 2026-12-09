@@ -22,7 +22,7 @@ export interface SpecFilter {
   include?: PathMatcher;
 }
 
-/** One parsed spec/fragment file, memoized on (path, mtimeMs, size). */
+/** One parsed spec/fragment file, memoized on path plus its exact bytes. */
 export interface ParsedSpecFile {
   content: string;
   document: unknown;
@@ -30,7 +30,13 @@ export interface ParsedSpecFile {
   size: number;
 }
 
-const parsedFileCache = new Map<string, ParsedSpecFile>();
+interface ParsedFileCacheEntry {
+  file: ParsedSpecFile;
+  /** Bytes the parse was produced from; content equality is authoritative. */
+  bytes: Buffer;
+}
+
+const parsedFileCache = new Map<string, ParsedFileCacheEntry>();
 
 /**
  * Whether an import specifier should be resolved as an OpenAPI document.
@@ -46,31 +52,40 @@ export function isSpecId(id: string): boolean {
 }
 
 /**
- * Reads and parses a spec/fragment file, memoized on `(path, mtimeMs, size)`.
- * Always re-stats so edits are picked up, and reuses the parse when the file is
- * unchanged. Bounded, oldest entry evicted first.
+ * Reads and parses a spec/fragment file.
+ *
+ * Every call stats and reads the file, so edits are always picked up. The
+ * cached parse is reused only when the freshly read bytes equal the bytes it
+ * was produced from; `mtimeMs`/`size` are just a cheap pre-filter, since
+ * timestamps can be preserved across checkouts or restored by tooling. Bounded,
+ * oldest entry evicted first.
  */
 export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
   const resolved = path.resolve(filePath);
   const stats = await stat(resolved);
+  const bytes = await readFile(resolved);
   const cached = parsedFileCache.get(resolved);
   if (
     cached &&
-    cached.mtimeMs === stats.mtimeMs &&
-    cached.size === stats.size
+    cached.file.mtimeMs === stats.mtimeMs &&
+    cached.file.size === stats.size &&
+    cached.bytes.equals(bytes)
   ) {
     // Refresh recency so the bounded cache evicts genuinely cold entries.
     parsedFileCache.delete(resolved);
     parsedFileCache.set(resolved, cached);
-    return cached;
+    return cached.file;
   }
 
-  const content = await readFile(resolved, "utf8");
-  const parsed: ParsedSpecFile = {
-    content,
-    document: parseYamlDocument(content),
-    mtimeMs: stats.mtimeMs,
-    size: stats.size,
+  const content = bytes.toString("utf8");
+  const parsed: ParsedFileCacheEntry = {
+    file: {
+      content,
+      document: parseYamlDocument(content),
+      mtimeMs: stats.mtimeMs,
+      size: stats.size,
+    },
+    bytes,
   };
   parsedFileCache.delete(resolved);
   parsedFileCache.set(resolved, parsed);
@@ -81,7 +96,7 @@ export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
     }
     parsedFileCache.delete(oldest);
   }
-  return parsed;
+  return parsed.file;
 }
 
 function matchesPath(filePath: string, matcher: PathMatcher): boolean {

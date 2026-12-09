@@ -70,9 +70,10 @@ pnpm add -D typescript@rc
 }
 ```
 
-Add `.apical` to `.gitignore`: generated output is cached next to the spec,
-rebuilt on demand, and older revisions for the same spec are pruned
-automatically.
+Add `.apical` to `.gitignore`: generated output is cached next to the spec
+(under the project root for specs imported from an installed package, since Node
+refuses to strip types inside `node_modules`), rebuilt on demand, and older
+revisions for the same spec are pruned automatically.
 
 ## Configuring baseURL, auth and fetch
 
