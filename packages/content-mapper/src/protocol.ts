@@ -1,6 +1,11 @@
 import path from "node:path";
 
-import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
+import {
+  buildVirtualModule,
+  withStdoutSuppressed,
+  type EnsureGeneratedOptions,
+} from "./generator.js";
+import { normalizeGeneratorOptions, type GeneratorOptions } from "./options.js";
 
 /** Diagnostic code reported when apical-ts cannot generate a client. */
 export const GENERATION_FAILED_CODE = 5200;
@@ -43,7 +48,10 @@ export interface JsonRpcResponse {
 
 export interface ProtocolOptions {
   /** Seam for tests; the real mapper generates through apical-ts. */
-  buildModule?: (specPath: string) => Promise<string>;
+  buildModule?: (
+    specPath: string,
+    options?: EnsureGeneratedOptions,
+  ) => Promise<string>;
 }
 
 export interface ProtocolHandler {
@@ -101,6 +109,78 @@ function stringParam(
   return value;
 }
 
+function resolveProjectBaseDir(
+  params: Record<string, unknown> | undefined,
+): string {
+  const configFile =
+    typeof params?.["configFileName"] === "string"
+      ? params["configFileName"]
+      : typeof params?.["configFilePath"] === "string"
+        ? params["configFilePath"]
+        : undefined;
+  if (configFile) {
+    return path.dirname(configFile);
+  }
+  const currentDir = params?.["currentDirectory"];
+  if (typeof currentDir === "string" && currentDir) {
+    return currentDir;
+  }
+  return process.cwd();
+}
+
+function parseProjectOptions(
+  params: Record<string, unknown> | undefined,
+): EnsureGeneratedOptions | undefined {
+  const rawOptions = params?.["options"];
+  if (rawOptions === undefined) {
+    return undefined;
+  }
+  if (!isObject(rawOptions) || Array.isArray(rawOptions)) {
+    throw new Error("Invalid content mapper options: expected an object");
+  }
+
+  const baseDir = resolveProjectBaseDir(params);
+  const rawCacheDir = rawOptions["cacheDir"];
+  let cacheDir: string | undefined;
+  if (rawCacheDir !== undefined) {
+    if (typeof rawCacheDir !== "string" || !rawCacheDir.trim()) {
+      throw new Error(
+        "Invalid content mapper option: cacheDir must be a non-empty string",
+      );
+    }
+    cacheDir = path.resolve(baseDir, rawCacheDir.trim());
+  }
+
+  const normalized = normalizeGeneratorOptions(
+    {
+      extraProps: rawOptions["extraProps"] as GeneratorOptions["extraProps"],
+      formatOverrides: rawOptions[
+        "formatOverrides"
+      ] as GeneratorOptions["formatOverrides"],
+    },
+    baseDir,
+  );
+
+  if (
+    cacheDir === undefined &&
+    normalized.extraProps === undefined &&
+    normalized.formatOverrides.length === 0
+  ) {
+    return undefined;
+  }
+
+  return {
+    baseDir,
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
+    ...(normalized.extraProps !== undefined
+      ? { extraProps: normalized.extraProps }
+      : {}),
+    ...(normalized.formatOverrides.length > 0
+      ? { formatOverrides: normalized.formatOverrides }
+      : {}),
+  };
+}
+
 /**
  * Server side of the TypeScript content-mapper protocol: one stdio channel,
  * one transform per `.yaml` import.
@@ -109,7 +189,7 @@ export function createProtocolHandler(
   options: ProtocolOptions = {},
 ): ProtocolHandler {
   const buildModule = options.buildModule ?? buildVirtualModule;
-  const projects = new Set<string>();
+  const projects = new Map<string, EnsureGeneratedOptions | undefined>();
   let positionEncoding = "utf-16";
 
   async function transform(
@@ -119,6 +199,7 @@ export function createProtocolHandler(
     if (!projects.has(projectHandle)) {
       throw new Error(`Project has not been opened: ${projectHandle}`);
     }
+    const projectOptions = projects.get(projectHandle);
 
     const fileName = stringParam(params, "fileName");
     const specPath = path.isAbsolute(fileName)
@@ -126,7 +207,11 @@ export function createProtocolHandler(
       : path.resolve(process.cwd(), fileName);
 
     try {
-      const text = await withStdoutSuppressed(() => buildModule(specPath));
+      const text = await withStdoutSuppressed(() =>
+        projectOptions
+          ? buildModule(specPath, projectOptions)
+          : buildModule(specPath),
+      );
       return { extension: ".ts", text };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -174,7 +259,8 @@ export function createProtocolHandler(
           });
         }
         case "openProject": {
-          projects.add(stringParam(request.params, "projectHandle"));
+          const projectHandle = stringParam(request.params, "projectHandle");
+          projects.set(projectHandle, parseProjectOptions(request.params));
           return respond({});
         }
         case "closeProject": {

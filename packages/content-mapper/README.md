@@ -28,7 +28,7 @@ YAML and the types follow.
 - Node.js 24 or newer.
 - TypeScript 7.1 or newer on the client side (`contentMappers` in
   `tsconfig.json` only exist from that version). The package declares
-  `typescript >=7.1.0-0` as an optional peer, because nothing imports it at
+  `typescript >=7.1.1-rc` as an optional peer, because nothing imports it at
   runtime.
 - `zod` v4 and `@standard-schema/spec`: the generated files import them, so they
   stay peer dependencies of your project.
@@ -39,7 +39,7 @@ YAML and the types follow.
 
 ```bash
 pnpm add @apical-ts/content-mapper zod @standard-schema/spec
-pnpm add -D typescript@beta
+pnpm add -D typescript@rc
 ```
 
 Declare the mapper in `tsconfig.json`:
@@ -71,6 +71,56 @@ tsc --noEmit --runExternalCode
 imports its own files with explicit `.ts` extensions, and the mapper manifest
 asks for that setting on your behalf.
 
+## Configuring baseURL, auth and fetch
+
+The module re-exports `globalConfig` from the generated client runtime. Override
+`baseURL`, auth headers or `fetch` per call:
+
+```ts
+import { getPetById, globalConfig } from "./petstore.yaml";
+
+const res = await getPetById(
+  { path: { petId: 42n }, headers: { api_key: token } },
+  {
+    ...globalConfig,
+    baseURL: "https://staging.example.com/api/v3",
+    fetch: customFetch,
+  },
+);
+```
+
+## Generator options
+
+Pass `@apical-ts/craft` options through `tsconfig.json`
+`contentMappers[].options` and match them in your bundler plugin (`apicalOas()`
+/ `apicalOasRollup()`) so type checking and bundling share the same cache hash:
+
+```json
+{
+  "contentMappers": [
+    {
+      "package": "@apical-ts/content-mapper",
+      "extensions": [".yaml", ".yml"],
+      "options": {
+        "extraProps": "strict",
+        "formatOverrides": {
+          "tax-code": "./src/schemas/TaxCode.ts#TaxCode"
+        }
+      }
+    }
+  ]
+}
+```
+
+- `extraProps`: `"strip"` (default), `"loose"`, or `"strict"` for generated
+  object schemas.
+- `formatOverrides`: maps OpenAPI string `format` names to custom Zod schema
+  imports (`<module-or-path>[#<export>]`), or accepts `StringFormatOverride[]`.
+  Relative paths resolve from the `tsconfig.json` directory (or `process.cwd()`
+  for bundler plugins).
+- `cacheDir`: overrides the cache root per project (equivalent to
+  `APICAL_CACHE_DIR`).
+
 ## How it works
 
 For every `.yaml` import TypeScript runs `dist/mapper.js` and asks for a module.
@@ -93,7 +143,9 @@ and the `@apical-ts/craft` version, so editing the spec, a `$ref` target or
 upgrading the engine regenerates; the rest of the time the cached output is
 reused and type checking stays fast. Generation writes into a staging directory
 and publishes it atomically without disturbing concurrent processes, so an
-interrupted or parallel run cannot leave a half-written cache behind.
+interrupted or parallel run cannot leave a half-written cache behind. Older
+cached revisions for the same spec are pruned automatically when a new revision
+is published, leaving caches for other specs intact.
 
 The cache lives next to the spec rather than in `node_modules` because Node
 refuses to strip types for files under `node_modules`. Add `.apical` to your
@@ -146,12 +198,22 @@ import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
 export default defineConfig({ plugins: [apicalOasRollup()] });
 ```
 
+**Vitest**:
+
+```ts
+// vitest.config.ts
+import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({ plugins: [apicalOasRollup()] });
+```
+
 Both plugins run the same generator, so generation happens inside the build and
 there is no separate step to remember. Rollup gets `moduleSideEffects: false`
 from the plugin; esbuild reaches the same result through its own analysis.
-Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; you can also
-narrow interception explicitly with `{ include, exclude, cacheDir }` options
-(e.g. `apicalOasRollup({ include: /\.openapi\.ya?ml$/ })`).
+Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; you can also pass
+`{ include, exclude, cacheDir, extraProps, formatOverrides }` options (e.g.
+`apicalOasRollup({ include: /\.openapi\.ya?ml$/, extraProps: "strict" })`).
 
 Measured on the example in this repository (one operation and two operations,
 trimmed Petstore, zod kept external):
@@ -180,8 +242,6 @@ it is the same price whether the client was generated ahead of time or not.
 - The flat `export *` facade merges operations, schemas and client runtime
   exports into one module, so a schema colliding with an operation ID or a
   runtime export (`GlobalConfig`, `AuthHeaders`, etc.) can cause `TS2308`.
-- One cache directory per spec revision accumulates; nothing prunes old hashes
-  automatically.
 - `tsc --watch` watches the entry spec only (TypeScript's content-mapper
   protocol has no dependency list yet). esbuild, Rollup and Vite watch mode
   watch local `$ref` targets as well.
@@ -190,8 +250,8 @@ it is the same price whether the client was generated ahead of time or not.
   rejects before any mapper runs) nor as an `http(s)` `$ref` inside the spec,
   which apical's ref parser cannot fetch. Download the spec and its referenced
   files, then import the local path.
-- Webpack and Jest have no integration yet; Node, esbuild, tsup, Vite and Rollup
-  are covered.
+- Webpack and Jest have no integration yet; Node, esbuild, tsup, Vite, Vitest
+  and Rollup are covered.
 
 ## Development
 

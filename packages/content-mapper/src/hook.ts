@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
 
-import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
+import {
+  buildVirtualModule,
+  withStdoutSuppressed,
+  type EnsureGeneratedOptions,
+} from "./generator.js";
 import { isOpenApiFile, isSpecId } from "./spec.js";
 
 interface ResolveContext {
@@ -25,6 +29,13 @@ interface LoadedModule {
 }
 
 type NextLoad = (url: string, context: unknown) => Promise<LoadedModule>;
+
+let hookOptions: EnsureGeneratedOptions | undefined;
+
+/** Configures generator options when registering the hook programmatically. */
+export function initialize(data?: EnsureGeneratedOptions): void {
+  hookOptions = data;
+}
 
 /**
  * Node module hooks: an OpenAPI `.yaml`/`.yml` import becomes the generated
@@ -75,7 +86,9 @@ export async function load(
       const filePath = fileURLToPath(parsed);
       if (await isOpenApiFile(filePath)) {
         const source = await withStdoutSuppressed(() =>
-          buildVirtualModule(filePath),
+          hookOptions
+            ? buildVirtualModule(filePath, hookOptions)
+            : buildVirtualModule(filePath),
         );
         return { format: "module", shortCircuit: true, source };
       }

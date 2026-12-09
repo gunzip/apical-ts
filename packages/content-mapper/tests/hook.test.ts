@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,7 +22,7 @@ vi.mock("../src/generator.js", async (importOriginal) => {
   };
 });
 
-import { load, resolve } from "../src/hook.js";
+import { initialize, load, resolve } from "../src/hook.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
 
@@ -44,6 +44,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  initialize(undefined);
   hookMocks.onBuild = undefined;
   vi.unstubAllEnvs();
   vi.clearAllMocks();
@@ -175,5 +176,19 @@ describe("load", () => {
     expect(stdout).not.toHaveBeenCalled();
     expect(stderr).toHaveBeenCalledWith("generating...\n");
     expect(process.stdout.write).toBe(originalWrite);
+  });
+
+  it("forwards options configured via initialize", async () => {
+    initialize({ extraProps: "strict" });
+
+    const result = await load(pathToFileURL(FIXTURE).href, undefined, nextLoad);
+    const schemaPath = path.resolve(
+      path.dirname(FIXTURE),
+      /from "([^"]+schemas\/index\.ts)"/.exec(result.source as string)![1]!,
+    );
+
+    expect(
+      await readFile(path.join(path.dirname(schemaPath), "Thing.ts"), "utf8"),
+    ).toContain(".strict()");
   });
 });

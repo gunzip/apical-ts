@@ -36,6 +36,16 @@ export {
 } from "./spec.js";
 
 export {
+  normalizeGeneratorOptions,
+  type ExtraPropsMode,
+  type FormatOverridesInput,
+  type GeneratorOptions,
+  type NormalizedGeneratorOptions,
+  type StringFormatOverride,
+  type StringFormatOverrideImport,
+} from "./options.js";
+
+export {
   apicalOas,
   apicalOasRollup,
   type EsbuildPluginLike,

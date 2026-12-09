@@ -67,7 +67,7 @@
   },
   "peerDependencies": {
     "@standard-schema/spec": "^1.0.0",
-    "typescript": ">=7.1.0-0",
+    "typescript": ">=7.1.1-rc",
     "zod": "^4.0.0"
   },
   "peerDependenciesMeta": {

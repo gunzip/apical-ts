@@ -1,6 +1,15 @@
 import path from "node:path";
 
-import { buildVirtualModuleWithDeps } from "./generator.js";
+import {
+  buildVirtualModuleWithDeps,
+  type EnsureGeneratedOptions,
+} from "./generator.js";
+import type {
+  ExtraPropsMode,
+  FormatOverridesInput,
+  GeneratorOptions,
+  StringFormatOverride,
+} from "./options.js";
 import {
   isOpenApiFile,
   isSpecId,
@@ -13,11 +22,32 @@ import {
 
 const NAMESPACE = "apical-oas";
 
-export type { PathMatcher, SpecFilter };
+export type {
+  ExtraPropsMode,
+  FormatOverridesInput,
+  GeneratorOptions,
+  PathMatcher,
+  SpecFilter,
+  StringFormatOverride,
+};
 
-export interface PluginOptions extends SpecFilter {
+export interface PluginOptions extends SpecFilter, GeneratorOptions {
   /** Overrides the default `<specDir>/.apical` cache root. */
   cacheDir?: string;
+}
+
+function toEnsureGeneratedOptions(
+  options: PluginOptions,
+): EnsureGeneratedOptions {
+  return {
+    ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
+    ...(options.extraProps !== undefined
+      ? { extraProps: options.extraProps }
+      : {}),
+    ...(options.formatOverrides !== undefined
+      ? { formatOverrides: options.formatOverrides }
+      : {}),
+  };
 }
 
 /** Minimal structural types, so the package needs neither esbuild nor vite. */
@@ -124,7 +154,7 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
       build.onLoad({ filter: /.*/, namespace: NAMESPACE }, async (args) => {
         const { code, watchFiles } = await buildVirtualModuleWithDeps(
           args.path,
-          { cacheDir: options.cacheDir },
+          toEnsureGeneratedOptions(options),
         );
         return {
           contents: code,
@@ -155,9 +185,10 @@ export function apicalOasRollup(options: PluginOptions = {}): RollupPluginLike {
       ) {
         return null;
       }
-      const { code, watchFiles } = await buildVirtualModuleWithDeps(id, {
-        cacheDir: options.cacheDir,
-      });
+      const { code, watchFiles } = await buildVirtualModuleWithDeps(
+        id,
+        toEnsureGeneratedOptions(options),
+      );
       const addWatchFile = getWatchFileHook(this);
       if (addWatchFile) {
         const resolvedFile = path.resolve(id);

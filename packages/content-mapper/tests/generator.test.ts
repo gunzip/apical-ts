@@ -25,6 +25,7 @@ import {
   type GenerateFn,
   type GenerateInput,
 } from "../src/generator.js";
+import { normalizeGeneratorOptions } from "../src/options.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
 
@@ -92,6 +93,51 @@ describe("cacheKey", () => {
 
     expect(missing).not.toBe(present);
     expect(present).not.toBe(edited);
+  });
+
+  it("changes with generator options and stays independent of override order", () => {
+    const stripDefault = cacheKey("a", "1.0.0");
+    const stripExplicit = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({ extraProps: "strip" }),
+    );
+    const strict = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({ extraProps: "strict" }),
+    );
+    const loose = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({ extraProps: "loose" }),
+    );
+    const overridesA = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({
+        formatOverrides: { b: "@acme/b#B", a: "@acme/a#A" },
+      }),
+    );
+    const overridesB = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({
+        formatOverrides: { a: "@acme/a#A", b: "@acme/b#B" },
+      }),
+    );
+
+    expect(stripExplicit).toBe(stripDefault);
+    expect(strict).not.toBe(stripDefault);
+    expect(loose).not.toBe(stripDefault);
+    expect(strict).not.toBe(loose);
+    expect(overridesA).toBe(overridesB);
+    expect(overridesA).not.toBe(stripDefault);
   });
 });
 
@@ -405,6 +451,78 @@ describe("ensureGenerated", () => {
     expect(
       await readFile(path.join(outDir, "schemas", "index.ts"), "utf8"),
     ).toContain("Thing");
+  });
+
+  it("prunes previous cache directories for the same spec while preserving other specs", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const specA = path.join(directory, "specA.yaml");
+    const specB = path.join(directory, "specB.yaml");
+    await writeFile(specA, "openapi: 3.0.4\n# v1\n", "utf8");
+    await writeFile(specB, "openapi: 3.0.4\n# other\n", "utf8");
+
+    const firstA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+    const keptB = await ensureGenerated(specB, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    await writeFile(specA, "openapi: 3.0.4\n# v2\n", "utf8");
+    const secondA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    expect(secondA).not.toBe(firstA);
+    await expect(stat(firstA)).rejects.toThrow();
+    await expect(stat(secondA)).resolves.toBeTruthy();
+    await expect(stat(keptB)).resolves.toBeTruthy();
+  });
+
+  it("forwards extraProps and formatOverrides to the apical-ts pipeline", async () => {
+    const directory = await tempDir();
+    const taxCodePath = path.join(directory, "TaxCode.ts");
+    const specPath = path.join(directory, "api.yaml");
+    await writeFile(
+      taxCodePath,
+      'import { z } from "zod";\nexport const TaxCode = z.string();\n',
+      "utf8",
+    );
+    await writeFile(
+      specPath,
+      [
+        "openapi: 3.0.4",
+        "info: { title: Options, version: 1.0.0 }",
+        "paths: {}",
+        "components:",
+        "  schemas:",
+        "    Person:",
+        "      type: object",
+        "      required: [taxCode]",
+        "      properties:",
+        "        taxCode:",
+        "          type: string",
+        "          format: tax-code",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const outDir = await ensureGenerated(specPath, {
+      cacheDir: directory,
+      extraProps: "strict",
+      formatOverrides: { "tax-code": "./TaxCode.ts#TaxCode" },
+      baseDir: directory,
+    });
+
+    const personSchema = await readFile(
+      path.join(outDir, "schemas", "Person.ts"),
+      "utf8",
+    );
+    expect(personSchema).toContain(".strict()");
+    expect(personSchema).toContain("TaxCode");
   });
 });
 

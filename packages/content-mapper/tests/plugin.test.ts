@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -265,5 +265,49 @@ describe("apicalOasRollup (vite, rollup)", () => {
     ).resolves.toBeNull();
     await expect(plugin.load(`${FIXTURE}?raw`)).resolves.toBeNull();
     await expect(plugin.load(`${FIXTURE}?url`)).resolves.toBeNull();
+  });
+
+  it("forwards extraProps generator options in both plugins", async () => {
+    const esbuildCache = await mkdtemp(path.join(tmpdir(), "cm-esbuild-opt-"));
+    const rollupCache = await mkdtemp(path.join(tmpdir(), "cm-rollup-opt-"));
+    try {
+      const esbuildPlugin = setupEsbuild({
+        cacheDir: esbuildCache,
+        extraProps: "strict",
+      });
+      const esbuildResult = (await esbuildPlugin.load!({
+        namespace: "apical-oas",
+        path: FIXTURE,
+      })) as LoadResult;
+      const esbuildSchemaPath = path.resolve(
+        path.dirname(FIXTURE),
+        /from "([^"]+schemas\/index\.ts)"/.exec(esbuildResult.contents)![1]!,
+      );
+      expect(
+        await readFile(
+          path.join(path.dirname(esbuildSchemaPath), "Thing.ts"),
+          "utf8",
+        ),
+      ).toContain(".strict()");
+
+      const rollupPlugin = apicalOasRollup({
+        cacheDir: rollupCache,
+        extraProps: "strict",
+      });
+      const rollupLoaded = await rollupPlugin.load.call({}, FIXTURE);
+      const rollupSchemaPath = path.resolve(
+        path.dirname(FIXTURE),
+        /from "([^"]+schemas\/index\.ts)"/.exec(rollupLoaded!.code)![1]!,
+      );
+      expect(
+        await readFile(
+          path.join(path.dirname(rollupSchemaPath), "Thing.ts"),
+          "utf8",
+        ),
+      ).toContain(".strict()");
+    } finally {
+      await rm(esbuildCache, { recursive: true, force: true });
+      await rm(rollupCache, { recursive: true, force: true });
+    }
   });
 });

@@ -50,7 +50,7 @@ and hands the compiler a small module that re-exports the generated files.
 
 ```bash
 pnpm add @apical-ts/content-mapper zod @standard-schema/spec
-pnpm add -D typescript@beta
+pnpm add -D typescript@rc
 ```
 
 ```json
@@ -70,8 +70,27 @@ pnpm add -D typescript@beta
 }
 ```
 
-Add `.apical` to `.gitignore`: generated output is cached next to the spec and
-rebuilt on demand.
+Add `.apical` to `.gitignore`: generated output is cached next to the spec,
+rebuilt on demand, and older revisions for the same spec are pruned
+automatically.
+
+## Configuring baseURL, auth and fetch
+
+Override `baseURL`, auth headers or `fetch` per call by spreading the
+re-exported `globalConfig`:
+
+```ts
+import { getPetById, globalConfig } from "./petstore.yaml";
+
+const res = await getPetById(
+  { path: { petId: 42n }, headers: { api_key: token } },
+  {
+    ...globalConfig,
+    baseURL: "https://staging.example.com/api/v3",
+    fetch: customFetch,
+  },
+);
+```
 
 ## Running the result
 
@@ -93,7 +112,7 @@ await esbuild.build({
 ```
 
 ```js
-// Vite and Rollup
+// Vite, Vitest and Rollup
 import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
 export default defineConfig({ plugins: [apicalOasRollup()] });
 ```
@@ -101,6 +120,37 @@ export default defineConfig({ plugins: [apicalOasRollup()] });
 The plugins mark the module side-effect free, so
 `import * as api from "./petstore.yaml"` tree-shakes to the operations the
 application actually calls.
+
+## Generator options
+
+Pass `extraProps` (`"strip"`, `"loose"`, or `"strict"`) and `formatOverrides` in
+`tsconfig.json` `contentMappers[].options`, and pass the same options to
+`apicalOas()` / `apicalOasRollup()` so type checking and bundling reuse the same
+cache entry:
+
+```json
+{
+  "contentMappers": [
+    {
+      "package": "@apical-ts/content-mapper",
+      "extensions": [".yaml", ".yml"],
+      "options": {
+        "extraProps": "strict",
+        "formatOverrides": {
+          "tax-code": "./src/schemas/TaxCode.ts#TaxCode"
+        }
+      }
+    }
+  ]
+}
+```
+
+```js
+apicalOasRollup({
+  extraProps: "strict",
+  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
+});
+```
 
 The spec has to live on disk. A remote import
 (`import ... from "https://example.com/openapi.yaml"`) is rejected by TypeScript

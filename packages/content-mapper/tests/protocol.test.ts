@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -166,5 +167,75 @@ describe("createProtocolHandler", () => {
     );
 
     expect(response?.error?.code).toBe(-32603);
+  });
+
+  it("parses tsconfig contentMappers options on openProject and forwards them on transform", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+
+    const opened = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          options: {
+            cacheDir: "./.cache/apical",
+            extraProps: "strict",
+            formatOverrides: {
+              "tax-code": "./src/TaxCode.ts#TaxCode",
+            },
+          },
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(opened?.error).toBeUndefined();
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/repo/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenCalledWith("/repo/petstore.yaml", {
+      baseDir: "/repo",
+      cacheDir: path.resolve("/repo", "./.cache/apical"),
+      extraProps: "strict",
+      formatOverrides: [
+        {
+          format: "tax-code",
+          import: {
+            kind: "path",
+            path: path.resolve("/repo", "./src/TaxCode.ts"),
+          },
+          importName: "TaxCode",
+        },
+      ],
+    });
+  });
+
+  it("rejects invalid tsconfig contentMappers options on openProject", async () => {
+    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+
+    const response = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          options: { extraProps: "invalid" },
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(response?.error?.code).toBe(-32603);
+    expect(response?.error?.message).toContain("Invalid extraProps");
   });
 });

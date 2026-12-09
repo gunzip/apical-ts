@@ -15,6 +15,13 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
+import {
+  normalizeGeneratorOptions,
+  type ExtraPropsMode,
+  type GeneratorOptions,
+  type NormalizedGeneratorOptions,
+  type StringFormatOverride,
+} from "./options.js";
 import { collectSpecInputs, type SpecFileEntry } from "./refs.js";
 import { isOpenApiDocument, moduleSpecifier } from "./spec.js";
 
@@ -33,6 +40,7 @@ const CACHE_DIR_ENV = "APICAL_CACHE_DIR";
 const STALE_STAGING_MAX_AGE_MS = 10 * 60 * 1000;
 
 const STAGING_DIR_PATTERN = /\.staging-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
+const CACHE_ENTRY_PATTERN = /^[a-f0-9]{16}$/;
 const RECOVER_WAIT_MS = 20;
 const RECOVER_MAX_WAIT_ATTEMPTS = 50;
 
@@ -46,6 +54,8 @@ export interface BuildFacadeOptions {
 }
 
 export interface GenerateInput {
+  extraProps?: ExtraPropsMode;
+  formatOverrides?: StringFormatOverride[];
   generateClient: boolean;
   input: string;
   output: string;
@@ -58,7 +68,9 @@ export interface VirtualModuleResult {
   watchFiles: string[];
 }
 
-export interface EnsureGeneratedOptions {
+export interface EnsureGeneratedOptions extends GeneratorOptions {
+  /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
+  baseDir?: string;
   /** Overrides the default `<specDir>/.apical` cache root. */
   cacheDir?: string;
   /** Seam for tests; defaults to the real apical-ts pipeline. */
@@ -162,9 +174,10 @@ async function exists(target: string): Promise<boolean> {
 }
 
 /**
- * Cache key for one revision of a spec and its transitively referenced local
- * `$ref` files. Includes the apical-ts version so an upgrade regenerates
- * instead of serving output from the previous engine.
+ * Cache key for one revision of a spec, its transitively referenced local
+ * `$ref` files, and normalized generator options. Includes the apical-ts
+ * version so an upgrade regenerates instead of serving output from the
+ * previous engine.
  */
 export function cacheKey(
   content: Buffer | string,
@@ -172,6 +185,7 @@ export function cacheKey(
   referencedFiles: ReadonlyArray<
     Pick<SpecFileEntry, "content" | "relativePath">
   > = [],
+  generatorOptions?: NormalizedGeneratorOptions,
 ): string {
   const hash = createHash("sha256")
     .update(`apical-content-mapper:${CACHE_FORMAT}\0`)
@@ -188,6 +202,19 @@ export function cacheKey(
     } else {
       hash.update("present:");
       hash.update(ref.content);
+    }
+  }
+
+  if (generatorOptions?.extraProps && generatorOptions.extraProps !== "strip") {
+    hash.update(`\0extraProps:${generatorOptions.extraProps}`);
+  }
+
+  for (const override of generatorOptions?.formatOverrides ?? []) {
+    hash.update(`\0format:${override.format}\0${override.importName}\0`);
+    if (override.import.kind === "path") {
+      hash.update(`path:${override.import.path}`);
+    } else {
+      hash.update(`module:${override.import.specifier}`);
     }
   }
 
@@ -347,11 +374,48 @@ async function publishStaging(staging: string, outDir: string): Promise<void> {
   throw new Error(`Failed to publish generated cache at ${outDir}`);
 }
 
+async function pruneOldCaches(
+  cacheRoot: string,
+  currentCacheName: string,
+  specPath: string,
+): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(cacheRoot);
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (entry === currentCacheName || !CACHE_ENTRY_PATTERN.test(entry)) {
+      continue;
+    }
+    const entryDir = path.join(cacheRoot, entry);
+    if (inFlight.has(entryDir)) {
+      continue;
+    }
+    try {
+      const marker = await readFile(path.join(entryDir, ".complete"), "utf8");
+      const parsed: unknown = JSON.parse(marker);
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        Reflect.get(parsed, "spec") === specPath
+      ) {
+        await rm(entryDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Leave entries from other specs, older formats, or active runs alone.
+    }
+  }
+}
+
 async function generateInto(
   outDir: string,
   specPath: string,
   generate: GenerateFn,
   checkAlive: (pid: number) => boolean,
+  generatorOptions?: NormalizedGeneratorOptions,
 ): Promise<string> {
   const cacheRoot = path.dirname(outDir);
   await mkdir(cacheRoot, { recursive: true });
@@ -364,9 +428,25 @@ async function generateInto(
   const staging = `${outDir}.staging-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
   await rm(staging, { recursive: true, force: true });
   try {
-    await generate({ generateClient: true, input: specPath, output: staging });
-    await writeFile(path.join(staging, ".complete"), "", "utf8");
+    const generateInput: GenerateInput = {
+      generateClient: true,
+      input: specPath,
+      output: staging,
+      ...(generatorOptions?.extraProps !== undefined
+        ? { extraProps: generatorOptions.extraProps }
+        : {}),
+      ...(generatorOptions && generatorOptions.formatOverrides.length > 0
+        ? { formatOverrides: generatorOptions.formatOverrides }
+        : {}),
+    };
+    await generate(generateInput);
+    await writeFile(
+      path.join(staging, ".complete"),
+      JSON.stringify({ spec: specPath }),
+      "utf8",
+    );
     await publishStaging(staging, outDir);
+    await pruneOldCaches(cacheRoot, path.basename(outDir), specPath);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
@@ -381,10 +461,13 @@ async function ensureGeneratedForInputs(
   referencedFiles: ReadonlyArray<SpecFileEntry>,
   options: EnsureGeneratedOptions = {},
 ): Promise<string> {
-  const cacheRoot = options.cacheDir ?? defaultCacheRoot(specPath);
+  const normalizedOptions = normalizeGeneratorOptions(options, options.baseDir);
+  const cacheRoot = options.cacheDir
+    ? path.resolve(options.baseDir ?? process.cwd(), options.cacheDir)
+    : defaultCacheRoot(specPath);
   const outDir = path.join(
     cacheRoot,
-    cacheKey(content, craftVersion(), referencedFiles),
+    cacheKey(content, craftVersion(), referencedFiles, normalizedOptions),
   );
 
   if (await exists(path.join(outDir, ".complete"))) {
@@ -401,6 +484,7 @@ async function ensureGeneratedForInputs(
     specPath,
     options.generate ?? defaultGenerate,
     options.isProcessAlive ?? isProcessAlive,
+    normalizedOptions,
   );
   inFlight.set(outDir, task);
   try {
