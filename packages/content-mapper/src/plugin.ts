@@ -148,21 +148,19 @@ export function apicalOasRollup(options: PluginOptions = {}): RollupPluginLike {
   return {
     enforce: "pre",
     async load(this: unknown, id) {
-      const [file] = id.split("?");
       if (
-        !file ||
-        !isSpecId(file) ||
-        !matchesSpecFilter(file, options) ||
-        !(await isOpenApiFile(file))
+        !isSpecId(id) ||
+        !matchesSpecFilter(id, options) ||
+        !(await isOpenApiFile(id))
       ) {
         return null;
       }
-      const { code, watchFiles } = await buildVirtualModuleWithDeps(file, {
+      const { code, watchFiles } = await buildVirtualModuleWithDeps(id, {
         cacheDir: options.cacheDir,
       });
       const addWatchFile = getWatchFileHook(this);
       if (addWatchFile) {
-        const resolvedFile = path.resolve(file);
+        const resolvedFile = path.resolve(id);
         for (const dep of watchFiles) {
           if (dep !== resolvedFile) {
             addWatchFile(dep);

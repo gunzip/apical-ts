@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { stripYamlComment } from "./spec.js";
+
 export interface SpecFileEntry {
   /** Raw bytes of the referenced file, or `null` when the target is missing. */
   content: Buffer | null;
@@ -25,41 +27,7 @@ export interface SpecInputs {
 
 const REMOTE_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_PATTERN = /^[a-zA-Z]:[\\/]/;
-const REF_KEY_PATTERN = /(?:^|[\s,{[])(?:"\$ref"|'\$ref'|\$ref)\s*:\s*/g;
 const BLOCK_SCALAR_END_PATTERN = /(?:^|[\s:])[|>][+-]?\d*[+-]?\s*$/;
-
-function stripYamlComment(line: string): string {
-  let quote: '"' | "'" | undefined;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (quote === '"') {
-      if (ch === "\\") {
-        i += 1;
-      } else if (ch === '"') {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") {
-        if (line[i + 1] === "'") {
-          i += 1;
-        } else {
-          quote = undefined;
-        }
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
-      return line.slice(0, i);
-    }
-  }
-  return line;
-}
 
 function lineIndent(line: string): number {
   let count = 0;
@@ -139,6 +107,76 @@ function extractRefsFromObject(document: unknown): string[] {
   return refs;
 }
 
+function isRefKeyBoundary(line: string, index: number): boolean {
+  return index === 0 || /[\s,{[]/.test(line[index - 1]!);
+}
+
+function readQuotedKey(
+  line: string,
+  startIndex: number,
+  quote: '"' | "'",
+): { endIndex: number; value: string } | undefined {
+  let value = "";
+  for (let i = startIndex + 1; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < line.length) {
+        value += line[i + 1]!;
+        i += 1;
+      } else if (ch === '"') {
+        return { endIndex: i, value };
+      } else {
+        value += ch;
+      }
+    } else if (ch === "'") {
+      if (line[i + 1] === "'") {
+        value += "'";
+        i += 1;
+      } else {
+        return { endIndex: i, value };
+      }
+    } else {
+      value += ch;
+    }
+  }
+  return undefined;
+}
+
+function findRefValueStarts(line: string): number[] {
+  const starts: number[] = [];
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '"' || ch === "'") {
+      const quoted = readQuotedKey(line, i, ch);
+      if (!quoted) {
+        break;
+      }
+      const afterQuote = quoted.endIndex + 1;
+      if (quoted.value === "$ref" && isRefKeyBoundary(line, i)) {
+        const colonMatch = /^\s*:\s*/.exec(line.slice(afterQuote));
+        if (colonMatch) {
+          const valueStart = afterQuote + colonMatch[0].length;
+          starts.push(valueStart);
+          i = valueStart - 1;
+          continue;
+        }
+      }
+      i = quoted.endIndex;
+      continue;
+    }
+
+    if (ch === "$" && isRefKeyBoundary(line, i)) {
+      const keyMatch = /^\$ref\s*:\s*/.exec(line.slice(i));
+      if (keyMatch) {
+        const valueStart = i + keyMatch[0].length;
+        starts.push(valueStart);
+        i = valueStart - 1;
+      }
+    }
+  }
+  return starts;
+}
+
 function extractRawYamlRefs(content: string): string[] {
   const trimmed = content.replace(/^\uFEFF/, "").trimStart();
   if (trimmed.startsWith("{")) {
@@ -173,10 +211,8 @@ function extractRawYamlRefs(content: string): string[] {
       blockScalarIndent = lineIndent(line);
     }
 
-    REF_KEY_PATTERN.lastIndex = 0;
-    let match = REF_KEY_PATTERN.exec(stripped);
-    while (match) {
-      const valueText = stripped.slice(match.index + match[0].length);
+    for (const valueStart of findRefValueStarts(stripped)) {
+      const valueText = stripped.slice(valueStart);
       const inlineValue = readScalarValue(valueText);
       if (inlineValue) {
         refs.push(inlineValue);
@@ -198,7 +234,6 @@ function extractRawYamlRefs(content: string): string[] {
           break;
         }
       }
-      match = REF_KEY_PATTERN.exec(stripped);
     }
   }
 

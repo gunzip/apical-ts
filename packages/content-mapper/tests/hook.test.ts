@@ -4,6 +4,24 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const hookMocks = vi.hoisted(() => ({
+  onBuild: undefined as (() => void) | undefined,
+}));
+
+vi.mock("../src/generator.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/generator.js")>();
+  return {
+    ...actual,
+    buildVirtualModule: async (
+      specPath: string,
+      options?: Parameters<typeof actual.buildVirtualModule>[1],
+    ) => {
+      hookMocks.onBuild?.();
+      return actual.buildVirtualModule(specPath, options);
+    },
+  };
+});
+
 import { load, resolve } from "../src/hook.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
@@ -26,8 +44,10 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  hookMocks.onBuild = undefined;
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   await rm(cacheDir, { recursive: true, force: true });
 });
 
@@ -82,6 +102,21 @@ describe("resolve", () => {
 
     expect(nextResolve).toHaveBeenCalled();
   });
+
+  it("delegates non-file specifiers to the default resolver", async () => {
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    await resolve(
+      "https://example.com/petstore.yaml",
+      { parentURL },
+      nextResolve,
+    );
+
+    expect(nextResolve).toHaveBeenCalledWith(
+      "https://example.com/petstore.yaml",
+      { parentURL },
+    );
+  });
 });
 
 describe("load", () => {
@@ -116,5 +151,29 @@ describe("load", () => {
 
     expect(result.source).toBe(`loaded:${url}`);
     expect(nextLoad).toHaveBeenCalled();
+  });
+
+  it("passes query-suffixed YAML URLs through to the default loader", async () => {
+    const url = `${pathToFileURL(FIXTURE).href}?raw`;
+
+    const result = await load(url, undefined, nextLoad);
+
+    expect(result.source).toBe(`loaded:${url}`);
+    expect(nextLoad).toHaveBeenCalledWith(url, undefined);
+  });
+
+  it("redirects craft stdout progress to stderr on cold cache", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const originalWrite = process.stdout.write;
+    hookMocks.onBuild = () => {
+      process.stdout.write("generating...\n");
+    };
+
+    await load(pathToFileURL(FIXTURE).href, undefined, nextLoad);
+
+    expect(stdout).not.toHaveBeenCalled();
+    expect(stderr).toHaveBeenCalledWith("generating...\n");
+    expect(process.stdout.write).toBe(originalWrite);
   });
 });

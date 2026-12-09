@@ -4,8 +4,8 @@ Import an OpenAPI document straight into TypeScript and use the apical-ts client
 without running code generation first. The `.yaml` import is resolved at type
 check time (TypeScript 7.1 content mapper) and at build or run time (bundler
 plugin and Node loader), and it exposes exactly what
-[`@apical-ts/craft`](../craft) generates: typed operation functions, zod schemas
-and the inferred model types.
+[`@apical-ts/craft`](../../apps/craft) generates: typed operation functions, zod
+schemas and the inferred model types.
 
 ```ts
 import { getPetById, type Pet } from "./petstore.yaml";
@@ -98,7 +98,9 @@ interrupted or parallel run cannot leave a half-written cache behind.
 The cache lives next to the spec rather than in `node_modules` because Node
 refuses to strip types for files under `node_modules`. Add `.apical` to your
 `.gitignore`; `APICAL_CACHE_DIR` moves it somewhere else if the spec directory
-is read only.
+is read only (keep it under a directory whose ancestor chain contains
+`node_modules`, such as `./.cache/apical`, because generated files import `zod`
+and `@standard-schema/spec`).
 
 Every line of the virtual module is a plain re-export on purpose. A pre-bound
 object (`export default configureOperations(operations, globalConfig)`) reads
@@ -175,6 +177,9 @@ it is the same price whether the client was generated ahead of time or not.
 - Diagnostics inside generated code appear as "location is in virtual code with
   no corresponding location in the original file". There is no span mapping back
   to the YAML yet.
+- The flat `export *` facade merges operations, schemas and client runtime
+  exports into one module, so a schema colliding with an operation ID or a
+  runtime export (`GlobalConfig`, `AuthHeaders`, etc.) can cause `TS2308`.
 - One cache directory per spec revision accumulates; nothing prunes old hashes
   automatically.
 - `tsc --watch` watches the entry spec only (TypeScript's content-mapper

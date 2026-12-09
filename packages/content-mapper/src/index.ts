@@ -8,6 +8,7 @@ export {
   ensureGenerated,
   isProcessAlive,
   withStdoutSuppressed,
+  type BuildFacadeOptions,
   type EnsureGeneratedOptions,
   type GenerateFn,
   type GenerateInput,

@@ -7,10 +7,12 @@ import {
   readdir,
   rename,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 import { collectSpecInputs, type SpecFileEntry } from "./refs.js";
@@ -31,6 +33,17 @@ const CACHE_DIR_ENV = "APICAL_CACHE_DIR";
 const STALE_STAGING_MAX_AGE_MS = 10 * 60 * 1000;
 
 const STAGING_DIR_PATTERN = /\.staging-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
+const RECOVER_WAIT_MS = 20;
+const RECOVER_MAX_WAIT_ATTEMPTS = 50;
+
+export interface BuildFacadeOptions {
+  /** Re-export `client/index.ts` (defaults to `true`). */
+  includeClient?: boolean;
+  /** Re-export `client/runtime.ts` (defaults to `true`). */
+  includeRuntime?: boolean;
+  /** Re-export `schemas/index.ts` (defaults to `true`). */
+  includeSchemas?: boolean;
+}
 
 export interface GenerateInput {
   generateClient: boolean;
@@ -223,6 +236,15 @@ function isStagingStale(
   return now - createdAt >= STALE_STAGING_MAX_AGE_MS;
 }
 
+async function isRecoverLockStale(lockDir: string): Promise<boolean> {
+  try {
+    const info = await stat(lockDir);
+    return Date.now() - info.mtimeMs >= STALE_STAGING_MAX_AGE_MS;
+  } catch {
+    return false;
+  }
+}
+
 async function removeStaleStaging(
   cacheRoot: string,
   cacheName: string,
@@ -237,6 +259,40 @@ async function removeStaleStaging(
     if (isStagingStale(entry, now, checkAlive)) {
       await rm(path.join(cacheRoot, entry), { recursive: true, force: true });
     }
+  }
+  const lockDir = path.join(cacheRoot, `${cacheName}.recover-lock`);
+  if (await isRecoverLockStale(lockDir)) {
+    await rm(lockDir, { recursive: true, force: true });
+  }
+}
+
+async function replaceIncompleteCache(
+  staging: string,
+  outDir: string,
+): Promise<void> {
+  const completeMarker = path.join(outDir, ".complete");
+  if (await exists(completeMarker)) {
+    await rm(staging, { recursive: true, force: true });
+    return;
+  }
+
+  // Move the incomplete directory aside atomically while holding the lock so
+  // concurrent processes cannot race on removing or replacing `outDir`.
+  const orphaned = `${outDir}.orphaned-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  try {
+    await rename(outDir, orphaned);
+  } catch {
+    // Another process may have already removed `outDir`.
+  }
+  await rm(orphaned, { recursive: true, force: true });
+
+  try {
+    await rename(staging, outDir);
+  } catch {
+    if (!(await exists(completeMarker))) {
+      throw new Error(`Failed to publish generated cache at ${outDir}`);
+    }
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
@@ -255,35 +311,40 @@ async function publishStaging(staging: string, outDir: string): Promise<void> {
     return;
   }
 
-  // Move the incomplete directory aside atomically rather than deleting `outDir`
-  // in place, so we can never remove a cache another process just completed.
-  const orphaned = `${outDir}.orphaned-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
-  try {
-    await rename(outDir, orphaned);
-  } catch {
-    // Another process may have already replaced or removed `outDir`.
-  }
-
-  if (await exists(path.join(orphaned, ".complete"))) {
+  const lockDir = `${outDir}.recover-lock`;
+  for (let attempt = 0; attempt < RECOVER_MAX_WAIT_ATTEMPTS; attempt += 1) {
     try {
-      await rename(orphaned, outDir);
-      await rm(staging, { recursive: true, force: true });
-      return;
-    } catch {
-      await rm(orphaned, { recursive: true, force: true });
+      await mkdir(lockDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw error;
+      }
+      if (await exists(completeMarker)) {
+        await rm(staging, { recursive: true, force: true });
+        return;
+      }
+      if (await isRecoverLockStale(lockDir)) {
+        await rm(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      await delay(RECOVER_WAIT_MS);
+      continue;
     }
-  } else {
-    await rm(orphaned, { recursive: true, force: true });
+
+    try {
+      await replaceIncompleteCache(staging, outDir);
+      return;
+    } finally {
+      await rm(lockDir, { recursive: true, force: true });
+    }
   }
 
-  try {
-    await rename(staging, outDir);
-  } catch {
+  if (await exists(completeMarker)) {
     await rm(staging, { recursive: true, force: true });
-    if (!(await exists(completeMarker))) {
-      throw new Error(`Failed to publish generated cache at ${outDir}`);
-    }
+    return;
   }
+
+  throw new Error(`Failed to publish generated cache at ${outDir}`);
 }
 
 async function generateInto(
@@ -304,13 +365,13 @@ async function generateInto(
   await rm(staging, { recursive: true, force: true });
   try {
     await generate({ generateClient: true, input: specPath, output: staging });
+    await writeFile(path.join(staging, ".complete"), "", "utf8");
+    await publishStaging(staging, outDir);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
 
-  await writeFile(path.join(staging, ".complete"), "", "utf8");
-  await publishStaging(staging, outDir);
   return outDir;
 }
 
@@ -357,9 +418,11 @@ export async function ensureGenerated(
   specPath: string,
   options: EnsureGeneratedOptions = {},
 ): Promise<string> {
-  const { entryContent, referencedFiles } = await collectSpecInputs(specPath);
+  const resolvedSpec = path.resolve(specPath);
+  const { entryContent, referencedFiles } =
+    await collectSpecInputs(resolvedSpec);
   return ensureGeneratedForInputs(
-    specPath,
+    resolvedSpec,
     entryContent,
     referencedFiles,
     options,
@@ -375,12 +438,26 @@ export async function ensureGenerated(
  * which defeats tree-shaking: the same Petstore bundle grows from 9.8 kB to
  * 34.7 kB minified.
  */
-export function buildFacade(specPath: string, outDir: string): string {
-  const targets = [
-    ["client", "index.ts"],
-    ["schemas", "index.ts"],
-    ["client", "runtime.ts"],
-  ];
+export function buildFacade(
+  specPath: string,
+  outDir: string,
+  options: BuildFacadeOptions = {},
+): string {
+  const {
+    includeClient = true,
+    includeRuntime = true,
+    includeSchemas = true,
+  } = options;
+  const targets: string[][] = [];
+  if (includeClient) {
+    targets.push(["client", "index.ts"]);
+  }
+  if (includeSchemas) {
+    targets.push(["schemas", "index.ts"]);
+  }
+  if (includeRuntime) {
+    targets.push(["client", "runtime.ts"]);
+  }
   const lines = targets.map((segments) => {
     const specifier = moduleSpecifier(specPath, path.join(outDir, ...segments));
     return `export * from "${specifier}";`;
@@ -404,12 +481,14 @@ async function hasModules(directory: string): Promise<boolean> {
   }
 }
 
-async function producedModules(outDir: string): Promise<boolean> {
+async function producedModules(
+  outDir: string,
+): Promise<{ client: boolean; schemas: boolean }> {
   const [client, schemas] = await Promise.all([
     hasModules(path.join(outDir, "client")),
     hasModules(path.join(outDir, "schemas")),
   ]);
-  return client || schemas;
+  return { client, schemas };
 }
 
 /** Module served for a `.yaml` that no client was generated from. */
@@ -445,19 +524,24 @@ export async function buildVirtualModuleWithDeps(
     entryBuffer,
   );
   const outDir = await ensureGeneratedForInputs(
-    specPath,
+    resolvedEntry,
     entryContent,
     referencedFiles,
     options,
   );
-  if (!(await producedModules(outDir))) {
+  const modules = await producedModules(outDir);
+  if (!modules.client && !modules.schemas) {
     return {
       code: buildTextModule(entryText),
       watchFiles,
     };
   }
   return {
-    code: buildFacade(specPath, outDir),
+    code: buildFacade(resolvedEntry, outDir, {
+      includeClient: modules.client,
+      includeRuntime: modules.client,
+      includeSchemas: modules.schemas,
+    }),
     watchFiles,
   };
 }

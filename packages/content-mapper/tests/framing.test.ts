@@ -56,6 +56,18 @@ describe("takeFrame", () => {
     expect(takeFrame(Buffer.from("X-Nope: 1\r\n\r\n{}"))).toBeUndefined();
   });
 
+  it("skips a malformed header without Content-Length and reads the next valid frame", () => {
+    const buffer = Buffer.concat([
+      Buffer.from("X-Nope: 1\r\n\r\n"),
+      frame('{"id":2}'),
+    ]);
+
+    const result = takeFrame(buffer);
+
+    expect(result?.body).toBe('{"id":2}');
+    expect(result?.rest).toHaveLength(0);
+  });
+
   it("counts bytes, not characters", () => {
     const body = '{"name":"caffè"}';
     const buffer = Buffer.concat([

@@ -19,20 +19,27 @@ export function encodeMessage(payload: unknown): Buffer {
  * is still incomplete.
  */
 export function takeFrame(buffer: Buffer): Frame | undefined {
-  const headerEnd = buffer.indexOf(HEADER_SEPARATOR);
-  if (headerEnd === -1) {
-    return undefined;
+  let offset = 0;
+  while (offset < buffer.length) {
+    const headerEnd = buffer.indexOf(HEADER_SEPARATOR, offset);
+    if (headerEnd === -1) {
+      return undefined;
+    }
+    const header = buffer.subarray(offset, headerEnd).toString("ascii");
+    const match = /content-length:\s*(\d+)/i.exec(header);
+    const length = match?.[1] ? Number(match[1]) : Number.NaN;
+    const bodyStart = headerEnd + HEADER_SEPARATOR.length;
+    if (!Number.isFinite(length)) {
+      offset = bodyStart;
+      continue;
+    }
+    if (buffer.length < bodyStart + length) {
+      return undefined;
+    }
+    return {
+      body: buffer.subarray(bodyStart, bodyStart + length).toString("utf8"),
+      rest: buffer.subarray(bodyStart + length),
+    };
   }
-  const match = /content-length:\s*(\d+)/i.exec(
-    buffer.subarray(0, headerEnd).toString("ascii"),
-  );
-  const length = match?.[1] ? Number(match[1]) : Number.NaN;
-  const bodyStart = headerEnd + HEADER_SEPARATOR.length;
-  if (!Number.isFinite(length) || buffer.length < bodyStart + length) {
-    return undefined;
-  }
-  return {
-    body: buffer.subarray(bodyStart, bodyStart + length).toString("utf8"),
-    rest: buffer.subarray(bodyStart + length),
-  };
+  return undefined;
 }

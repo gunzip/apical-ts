@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 
-import { buildVirtualModule } from "./generator.js";
+import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
 import { isOpenApiFile, isSpecId } from "./spec.js";
 
 interface ResolveContext {
@@ -39,8 +39,16 @@ export async function resolve(
   nextResolve: NextResolve,
 ): Promise<ResolvedModule> {
   if (isSpecId(specifier) && context.parentURL?.startsWith("file:")) {
-    const resolved = new URL(specifier, context.parentURL);
-    if (await isOpenApiFile(fileURLToPath(resolved))) {
+    let resolved: URL;
+    try {
+      resolved = new URL(specifier, context.parentURL);
+    } catch {
+      return nextResolve(specifier, context);
+    }
+    if (
+      resolved.protocol === "file:" &&
+      (await isOpenApiFile(fileURLToPath(resolved)))
+    ) {
       return {
         format: "module",
         shortCircuit: true,
@@ -56,11 +64,21 @@ export async function load(
   context: unknown,
   nextLoad: NextLoad,
 ): Promise<LoadedModule> {
-  if (url.startsWith("file:") && isSpecId(new URL(url).pathname)) {
-    const filePath = fileURLToPath(url);
-    if (await isOpenApiFile(filePath)) {
-      const source = await buildVirtualModule(filePath);
-      return { format: "module", shortCircuit: true, source };
+  if (url.startsWith("file:")) {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return nextLoad(url, context);
+    }
+    if (!parsed.search && !parsed.hash && isSpecId(parsed.pathname)) {
+      const filePath = fileURLToPath(parsed);
+      if (await isOpenApiFile(filePath)) {
+        const source = await withStdoutSuppressed(() =>
+          buildVirtualModule(filePath),
+        );
+        return { format: "module", shortCircuit: true, source };
+      }
     }
   }
   return nextLoad(url, context);

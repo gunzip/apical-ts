@@ -99,6 +99,24 @@ describe("extractExternalRefs", () => {
       "/app/my schema.yaml",
     ]);
   });
+
+  it("ignores $ref substrings inside quoted YAML scalar values", () => {
+    const yaml = [
+      "openapi: 3.0.4",
+      "info:",
+      '  description: "Use $ref: ./inside-double.yaml for fragments"',
+      '  x-escaped: "Quote \\"$ref\\": ./escaped-double.yaml"',
+      '  x-example: \'{"$ref": "./inside-single.yaml"}\'',
+      "  x-single-escaped: 'It''s $ref: ./escaped-single.yaml'",
+      "paths:",
+      "  /real:",
+      "    $ref: ./real.yaml",
+    ].join("\n");
+
+    expect(extractExternalRefs(yaml, "/app/openapi.yaml")).toEqual([
+      "/app/real.yaml",
+    ]);
+  });
 });
 
 describe("collectSpecInputs", () => {

@@ -5,6 +5,7 @@ import {
   readdir,
   rm,
   stat,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -61,6 +62,7 @@ afterEach(async () => {
   for (const directory of temporaryDirectories.splice(0)) {
     await rm(directory, { recursive: true, force: true });
   }
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -298,6 +300,43 @@ describe("ensureGenerated", () => {
     await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
   });
 
+  it("reclaims a stale recovery lock encountered during publish", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const lockDir = `${outDir}.recover-lock`;
+    await mkdir(outDir, { recursive: true });
+    await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
+
+    const result = await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate: async (options) => {
+        await mkdir(lockDir, { recursive: true });
+        const staleTime = new Date(Date.now() - 11 * 60 * 1000);
+        await utimes(lockDir, staleTime, staleTime);
+        await mkdir(options.output, { recursive: true });
+        await writeFile(path.join(options.output, "client.ts"), "ok\n", "utf8");
+      },
+    });
+
+    expect(result).toBe(outDir);
+    await expect(stat(lockDir)).rejects.toThrow();
+    await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
+  });
+
+  it("returns an absolute directory even when given a relative spec path", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const relativeSpec = path.relative(process.cwd(), spec);
+
+    const outDir = await ensureGenerated(relativeSpec, {
+      generate: fakeGenerate(),
+    });
+
+    expect(path.isAbsolute(outDir)).toBe(true);
+    expect(outDir.startsWith(path.join(directory, ".apical"))).toBe(true);
+  });
+
   it("regenerates when an external $ref target changes", async () => {
     const directory = await tempDir();
     const schemaPath = path.join(directory, "pet.yaml");
@@ -466,7 +505,35 @@ describe("buildFacade", () => {
 
     expect(module).toContain('export * from "./');
     expect(module).toContain("schemas/index.ts");
+    expect(module).not.toContain("client/index.ts");
+    expect(module).not.toContain("client/runtime.ts");
     expect(module).not.toContain("export default");
+  });
+
+  it("omits the empty client index for a schemas-only spec through the real pipeline", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(
+      directory,
+      [
+        "openapi: 3.0.4",
+        "info: { title: ModelsOnly, version: 1.0.0 }",
+        "paths: {}",
+        "components:",
+        "  schemas:",
+        "    Pet:",
+        "      type: object",
+        "      required: [id]",
+        "      properties:",
+        "        id: { type: string }",
+      ].join("\n"),
+    );
+
+    const module = await buildVirtualModule(spec, { cacheDir });
+
+    expect(module).toContain("schemas/index.ts");
+    expect(module).not.toContain("client/index.ts");
+    expect(module).not.toContain("client/runtime.ts");
   });
 });
 

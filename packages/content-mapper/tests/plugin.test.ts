@@ -252,4 +252,18 @@ describe("apicalOasRollup (vite, rollup)", () => {
   it("runs before the default pipeline", () => {
     expect(apicalOasRollup().enforce).toBe("pre");
   });
+
+  it("ignores query-suffixed requests like ?raw and ?url", async () => {
+    const plugin = apicalOasRollup();
+    const parent = path.join(import.meta.dirname, "fixtures", "main.ts");
+
+    await expect(
+      plugin.resolveId("./mini.yaml?raw", parent),
+    ).resolves.toBeNull();
+    await expect(
+      plugin.resolveId("./mini.yaml?url", parent),
+    ).resolves.toBeNull();
+    await expect(plugin.load(`${FIXTURE}?raw`)).resolves.toBeNull();
+    await expect(plugin.load(`${FIXTURE}?url`)).resolves.toBeNull();
+  });
 });

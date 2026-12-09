@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const SPEC_EXTENSIONS = new Set([".yaml", ".yml"]);
 
@@ -54,10 +55,11 @@ export function matchesSpecFilter(
   return true;
 }
 
-function stripInlineComment(value: string): string {
+/** Strips an unquoted `#` YAML comment from a single line or value. */
+export function stripYamlComment(line: string): string {
   let quote: '"' | "'" | undefined;
-  for (let i = 0; i < value.length; i += 1) {
-    const ch = value[i]!;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
     if (quote === '"') {
       if (ch === "\\") {
         i += 1;
@@ -68,7 +70,7 @@ function stripInlineComment(value: string): string {
     }
     if (quote === "'") {
       if (ch === "'") {
-        if (value[i + 1] === "'") {
+        if (line[i + 1] === "'") {
           i += 1;
         } else {
           quote = undefined;
@@ -80,11 +82,11 @@ function stripInlineComment(value: string): string {
       quote = ch;
       continue;
     }
-    if (ch === "#" && (i === 0 || /\s/.test(value[i - 1]!))) {
-      return value.slice(0, i);
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) {
+      return line.slice(0, i);
     }
   }
-  return value;
+  return line;
 }
 
 /**
@@ -122,7 +124,7 @@ export function isOpenApiDocument(content: string): boolean {
     if (!match) {
       continue;
     }
-    const inlineValue = stripInlineComment(match[1] ?? "").trim();
+    const inlineValue = stripYamlComment(match[1] ?? "").trim();
     if (inlineValue) {
       if (VERSION_SCALAR_PATTERN.test(inlineValue)) {
         return true;
@@ -138,7 +140,7 @@ export function isOpenApiDocument(content: string): boolean {
         continue;
       }
       if (nextLine.startsWith(" ")) {
-        const nextValue = stripInlineComment(nextTrimmed).trim();
+        const nextValue = stripYamlComment(nextTrimmed).trim();
         if (VERSION_SCALAR_PATTERN.test(nextValue)) {
           return true;
         }
@@ -180,9 +182,10 @@ export function resolveSpecPath(
 
 /** Relative import specifier, always prefixed so it stays relative. */
 export function moduleSpecifier(fromFile: string, targetFile: string): string {
-  const relative = path
-    .relative(path.dirname(fromFile), targetFile)
-    .split(path.sep)
-    .join("/");
+  const rawRelative = path.relative(path.dirname(fromFile), targetFile);
+  if (path.isAbsolute(rawRelative)) {
+    return pathToFileURL(targetFile).href;
+  }
+  const relative = rawRelative.split(path.sep).join("/");
   return relative.startsWith("../") ? relative : `./${relative}`;
 }
