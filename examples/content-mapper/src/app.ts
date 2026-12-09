@@ -12,7 +12,7 @@ export async function loadPet(petId: bigint): Promise<Pet | undefined> {
     path: { petId },
   });
 
-  if (response.isValid && response.status === "200") {
+  if (response.status === "200") {
     const pet: Pet = response.parsed.data;
     return pet;
   }
@@ -24,9 +24,7 @@ export async function soldItems(): Promise<number | undefined> {
     headers: { api_key: "secret" },
   });
 
-  return response.isValid && response.status === "200"
-    ? response.parsed.data.sold
-    : undefined;
+  return response.status === "200" ? response.parsed.data.sold : undefined;
 }
 
 // The compiler reads the spec, so mistakes in the call site are errors here and

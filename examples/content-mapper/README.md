@@ -22,7 +22,7 @@ const res = await getPetById({
   path: { petId: 42n },
   headers: { api_key: "k" },
 });
-if (res.isValid && res.status === "200") {
+if (res.status === "200") {
   const pet: Pet = res.parsed.data;
 }
 ```

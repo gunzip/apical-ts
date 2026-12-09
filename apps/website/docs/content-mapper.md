@@ -30,7 +30,7 @@ const res = await getPetById({
   headers: { api_key: "secret" },
 });
 
-if (res.isValid && res.status === "200") {
+if (res.status === "200") {
   const pet: Pet = res.parsed.data;
 }
 ```
