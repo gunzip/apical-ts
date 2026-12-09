@@ -23,6 +23,7 @@ vi.mock("../src/generator.js", async (importOriginal) => {
 });
 
 import { initialize, load, resolve } from "../src/hook.js";
+import { OptionValidationError } from "../src/options.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
 
@@ -190,5 +191,15 @@ describe("load", () => {
     expect(
       await readFile(path.join(path.dirname(schemaPath), "Thing.ts"), "utf8"),
     ).toContain(".strict()");
+  });
+
+  it("rejects path overrides that Node would read as URL syntax", async () => {
+    initialize({ formatOverrides: { TaxCode: "./src/Tax#Code.ts#TaxCode" } });
+
+    const failure = load(pathToFileURL(FIXTURE).href, undefined, nextLoad);
+
+    await expect(failure).rejects.toBeInstanceOf(OptionValidationError);
+    await expect(failure).rejects.toThrow(/Tax#Code\.ts/);
+    expect(nextLoad).not.toHaveBeenCalled();
   });
 });

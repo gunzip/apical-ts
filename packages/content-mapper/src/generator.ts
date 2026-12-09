@@ -56,21 +56,12 @@ const CACHE_ENTRY_PATTERN = /^[a-f0-9]{16}$/;
 const READERS_DIR = ".readers";
 /** One lease per (scope, pid, revision): `<scope>.<pid>.<cacheName>`. */
 const READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)\.([a-f0-9]{16})$/;
-/** Leases written by an earlier, one-per-scope layout, cleaned up when stale. */
+/** Leases written by an earlier, one-per-scope layout, cleaned up when abandoned. */
 const LEGACY_READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)$/;
-/**
- * Upper bound on how long a lease keeps a revision alive. A lease that stops
- * being refreshed (the owning process exited or stopped reading it) expires,
- * so an abandoned revision is pruned instead of leaking forever.
- */
-export const LEASE_TTL_MS = 10 * 60 * 1000;
-/**
- * Refreshing at half the TTL keeps the lease valid while the process is still
- * using the revision, without rewriting the file on every hit.
- */
-const LEASE_REFRESH_MS = LEASE_TTL_MS / 2;
 /** Serializes lease scans, pinning and pruning for one cache root. */
 const PRUNE_LOCK_DIR = ".prune-lock";
+/** Recorded inside the prune lock directory so a dead owner is detected promptly. */
+const PRUNE_LOCK_OWNER_FILE = "owner";
 const DEFAULT_PRUNE_GRACE_MS = 60_000;
 const RECOVER_WAIT_MS = 20;
 const RECOVER_MAX_WAIT_ATTEMPTS = 50;
@@ -116,9 +107,9 @@ export interface VirtualModuleResult {
 }
 
 export interface EnsureGeneratedOptions extends GeneratorOptions {
-  /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
+  /** Base directory for resolving relative `cacheDir`/`formatOverrides` paths and the default cache root. */
   baseDir?: string;
-  /** Overrides the default `<specDir>/.apical` cache root. */
+  /** Overrides the default cache root (beside a project-local spec, else `<baseDir>/.apical`). */
   cacheDir?: string;
   /** Seam for tests; defaults to the real apical-ts pipeline. */
   generate?: GenerateFn;
@@ -333,14 +324,28 @@ function hasNodeModulesSegment(target: string): boolean {
   return target.split(/[\\/]/).some((segment) => segment === "node_modules");
 }
 
+/** True when `target` is a strict descendant of `directory`. */
+function isInsideDirectory(directory: string, target: string): boolean {
+  const relative = path.relative(directory, target);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
 /**
  * Cache root for `specPath` when the caller passes no explicit `cacheDir`.
  *
- * The default sits next to the spec, but a spec imported from an installed
- * package lives under `node_modules`, where Node refuses to strip types. In
- * that case the cache moves under `baseDir` instead; if that is inside
- * `node_modules` too, the caller has to choose a directory. `APICAL_CACHE_DIR`
- * always wins and is never rewritten.
+ * A project-local spec (one inside `baseDir`) gets a cache beside it, where
+ * relative imports keep resolving. A spec from outside the project cannot use
+ * that location: the generated code would sit away from the consuming project's
+ * `node_modules`, so type checking and Node execution could not resolve its
+ * dependencies. Such a spec, and one imported from an installed package under
+ * `node_modules` (where Node refuses to strip types), gets the cache under
+ * `baseDir` instead. If that is inside `node_modules` too, the caller has to
+ * choose a directory. `APICAL_CACHE_DIR` always wins and is never rewritten.
  */
 export function defaultCacheRoot(
   specPath: string,
@@ -352,8 +357,12 @@ export function defaultCacheRoot(
     return path.resolve(resolvedBaseDir, override);
   }
 
-  const besideSpec = path.join(path.resolve(path.dirname(specPath)), ".apical");
-  if (!hasNodeModulesSegment(besideSpec)) {
+  const resolvedSpec = path.resolve(specPath);
+  const besideSpec = path.join(path.dirname(resolvedSpec), ".apical");
+  if (
+    isInsideDirectory(resolvedBaseDir, resolvedSpec) &&
+    !hasNodeModulesSegment(besideSpec)
+  ) {
     return besideSpec;
   }
 
@@ -363,7 +372,7 @@ export function defaultCacheRoot(
   }
 
   throw new Error(
-    `Cannot place the generated cache for ${path.resolve(specPath)}: the spec lives under node_modules and the base directory (${resolvedBaseDir}) does too, where Node refuses to strip types. Set cacheDir (or the APICAL_CACHE_DIR environment variable) to a directory outside node_modules.`,
+    `Cannot place the generated cache for ${resolvedSpec}: neither its directory nor the base directory (${resolvedBaseDir}) is outside node_modules, where Node refuses to strip types. Set cacheDir (or the APICAL_CACHE_DIR environment variable) to a directory outside node_modules.`,
   );
 }
 
@@ -547,7 +556,9 @@ function readerScope(resolvedSpec: string, optionsKey: string): string {
  *
  * One lease file per (scope, pid, revision), so pinning a newer revision does
  * not mark the previous one unpinned while this process may still serve it.
- * Other processes read these leases before pruning. Best-effort: a missing
+ * Other processes read these leases before pruning. The lease stays valid for
+ * exactly as long as this process lives, so a long-lived compiler or dev
+ * server keeps its revisions however long it runs. Best-effort: a missing
  * lease only weakens pruning, it never breaks generation.
  */
 async function pinCacheEntry(
@@ -561,15 +572,8 @@ async function pinCacheEntry(
     `${scope}.${process.pid}.${cacheName}`,
   );
   const leaseKey = `${cacheRoot}\0${scope}\0${cacheName}`;
-  if (activeLeases.has(leaseKey)) {
-    try {
-      const info = await stat(leasePath);
-      if (Date.now() - info.mtimeMs < LEASE_REFRESH_MS) {
-        return;
-      }
-    } catch {
-      // Lease vanished (or was never written): rewrite it below.
-    }
+  if (activeLeases.has(leaseKey) && (await exists(leasePath))) {
+    return;
   }
   try {
     await mkdir(readersDir, { recursive: true });
@@ -581,22 +585,21 @@ async function pinCacheEntry(
 }
 
 /**
- * Deletes `leasePath` when `pid` is gone or the lease outlived `LEASE_TTL_MS`.
- * Returns whether the lease is still valid afterwards.
+ * Deletes `leasePath` when its owning `pid` is gone and returns whether the
+ * lease is still valid.
+ *
+ * Liveness is PID-based rather than age-based: a lease cannot expire while its
+ * process runs, which is what keeps a reader's revisions from being pruned
+ * under it. A PID reused by an unrelated process can therefore retain a
+ * superseded revision until that process exits; that is the accepted bound,
+ * and it errs toward keeping files a reader might still import.
  */
 async function removeIfStaleLease(
   leasePath: string,
   pid: number,
   checkAlive: (pid: number) => boolean,
 ): Promise<boolean> {
-  let expired = false;
-  try {
-    const info = await stat(leasePath);
-    expired = Date.now() - info.mtimeMs >= LEASE_TTL_MS;
-  } catch {
-    return false;
-  }
-  if (checkAlive(pid) && !expired) {
+  if (checkAlive(pid)) {
     return true;
   }
   try {
@@ -609,8 +612,8 @@ async function removeIfStaleLease(
 
 /**
  * Cache names another live process is still reading. Leases whose owner is
- * gone or that outlived their lifetime are removed so the directory does not
- * grow without bound and abandoned revisions become prunable again.
+ * gone are removed so the directory does not grow without bound and abandoned
+ * revisions become prunable again.
  */
 async function collectPinnedCacheNames(
   cacheRoot: string,
@@ -640,7 +643,7 @@ async function collectPinnedCacheNames(
     }
 
     // Leases from the earlier one-per-scope layout cannot name a revision, so
-    // they are never pinned; drop them once they are clearly stale.
+    // they are never pinned; drop them once their process is gone.
     const legacy = LEGACY_READER_LEASE_PATTERN.exec(entry);
     if (legacy) {
       const pid = Number(legacy[2]);
@@ -654,12 +657,55 @@ async function collectPinnedCacheNames(
 }
 
 /**
+ * PID recorded in a lock directory's owner file, or `undefined` when the file
+ * is missing or does not name a positive integer.
+ */
+async function readLockOwner(lockDir: string): Promise<number | undefined> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(path.join(lockDir, PRUNE_LOCK_OWNER_FILE), "utf8"),
+    );
+    if (typeof parsed !== "object" || parsed === null) {
+      return undefined;
+    }
+    const pid = Reflect.get(parsed, "pid");
+    return typeof pid === "number" && Number.isInteger(pid) && pid > 0
+      ? pid
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when `lockDir` can be reclaimed. A recorded owner decides immediately:
+ * a dead process is recovered on the next attempt instead of waiting out the
+ * age limit. A missing or malformed owner record (a lock written by an older
+ * version, or an owner that died between `mkdir` and the write) falls back to
+ * the age limit so a half-written lock cannot stay busy forever.
+ */
+async function isPruneLockStale(
+  lockDir: string,
+  checkAlive: (pid: number) => boolean,
+): Promise<boolean> {
+  const owner = await readLockOwner(lockDir);
+  if (owner !== undefined) {
+    return !checkAlive(owner);
+  }
+  return isRecoverLockStale(lockDir);
+}
+
+/**
  * Acquires the per-cache-root lock that serializes lease scans, pinning and
  * pruning. Returns the release function, or `undefined` when the lock stayed
  * busy for the whole retry budget.
+ *
+ * The owner PID is recorded inside the lock directory so a crashed holder is
+ * recovered immediately rather than after the age limit.
  */
 async function acquirePruneLock(
   cacheRoot: string,
+  checkAlive: (pid: number) => boolean,
 ): Promise<(() => Promise<void>) | undefined> {
   const lockDir = path.join(cacheRoot, PRUNE_LOCK_DIR);
   try {
@@ -670,55 +716,89 @@ async function acquirePruneLock(
   for (let attempt = 0; attempt < PRUNE_LOCK_MAX_WAIT_ATTEMPTS; attempt += 1) {
     try {
       await mkdir(lockDir);
-      return async () => {
-        await rm(lockDir, { recursive: true, force: true });
-      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         return undefined;
       }
-      if (await isRecoverLockStale(lockDir)) {
+      if (await isPruneLockStale(lockDir, checkAlive)) {
         await rm(lockDir, { recursive: true, force: true });
         continue;
       }
       await delay(RECOVER_WAIT_MS);
+      continue;
     }
+
+    try {
+      await writeFile(
+        path.join(lockDir, PRUNE_LOCK_OWNER_FILE),
+        JSON.stringify({ at: Date.now(), pid: process.pid }),
+        "utf8",
+      );
+    } catch {
+      // Without an owner record the lock could only be recovered by age, so
+      // releasing it and reporting a busy lock is safer than holding it.
+      await rm(lockDir, { recursive: true, force: true });
+      return undefined;
+    }
+    return async () => {
+      await rm(lockDir, { recursive: true, force: true });
+    };
   }
   return undefined;
 }
 
+/** Why a published revision could not be pinned and returned. */
+type PinOutcome = "pinned" | "missing" | "lock-busy";
+
+/**
+ * True when `outDir` still holds the revision named by `cacheName`: `.complete`
+ * exists and its marker names that key, so a directory generated from other
+ * inputs is removed instead of served. Must run under the prune lock, the only
+ * place an entry can be deleted.
+ */
+async function verifyPublishedEntry(
+  outDir: string,
+  cacheName: string,
+): Promise<boolean> {
+  const completeMarker = path.join(outDir, ".complete");
+  if (!(await exists(completeMarker))) {
+    return false;
+  }
+  if (!(await completionMarkerMatchesKey(completeMarker, cacheName))) {
+    // The directory name is the cache key, so a marker naming another key
+    // means this revision is corrupt: serving it would hand callers content
+    // generated from inputs they never saw.
+    await rm(outDir, { recursive: true, force: true });
+    return false;
+  }
+  return true;
+}
+
 /**
  * Pins `cacheName` for `scope` while holding the cache-root lock, re-checking
- * `.complete` first so a revision pruned between the caller's existence check
- * and the pin is never returned. Returns `false` when that happened.
+ * the entry first so a revision pruned between the caller's existence check
+ * and the pin is never returned. Returns `"missing"` when that happened and
+ * `"lock-busy"` when the lock stayed busy, which the caller retries instead of
+ * returning a directory a concurrent pruner may already have deleted.
  */
 async function pinVerifiedCacheEntry(
   cacheRoot: string,
   scope: string,
   cacheName: string,
-  outDir: string,
-): Promise<boolean> {
-  const completeMarker = path.join(outDir, ".complete");
-  const release = await acquirePruneLock(cacheRoot);
+  checkAlive: (pid: number) => boolean,
+): Promise<PinOutcome> {
+  const release = await acquirePruneLock(cacheRoot, checkAlive);
   if (!release) {
-    // Availability over strictness: a failed import is worse than a late
-    // prune, so pin anyway and skip pruning for this call.
-    await pinCacheEntry(cacheRoot, scope, cacheName);
-    return exists(completeMarker);
+    return "lock-busy";
   }
   try {
-    if (!(await exists(completeMarker))) {
-      return false;
-    }
-    if (!(await completionMarkerMatchesKey(completeMarker, cacheName))) {
-      // The directory name is the cache key, so a marker naming another key
-      // means this revision is corrupt: serving it would hand callers content
-      // generated from inputs they never saw.
-      await rm(outDir, { recursive: true, force: true });
-      return false;
+    if (
+      !(await verifyPublishedEntry(path.join(cacheRoot, cacheName), cacheName))
+    ) {
+      return "missing";
     }
     await pinCacheEntry(cacheRoot, scope, cacheName);
-    return true;
+    return "pinned";
   } finally {
     await release();
   }
@@ -799,15 +879,21 @@ async function pruneOldCaches(
   }
 }
 
-/** Outcome of one generation attempt. `published: false` means the inputs moved. */
+/**
+ * Outcome of one generation attempt. `published: false` means the inputs moved
+ * or the pin lost a race; `lockBusy` marks the latter so the caller reports
+ * lock contention rather than misleading "inputs kept changing".
+ */
 type GenerationOutcome =
   | { inputs: SpecInputs; published: true }
-  | { inputs: SpecInputs; published: false };
+  | { inputs: SpecInputs; published: false; lockBusy: boolean };
 
 /**
  * Pins `cacheName` and prunes superseded revisions while holding the
  * cache-root lock, so a concurrent pruner cannot delete the revision between
- * the pin and the first read.
+ * the pin and the first read. Re-checks the published entry under that lock:
+ * a pruner deletes only there, so any entry that vanished between publication
+ * and lock acquisition is detected and reported instead of returned.
  */
 async function pinAndPrune(
   cacheRoot: string,
@@ -818,15 +904,17 @@ async function pinAndPrune(
   createdAt: number,
   pruneGraceMs: number,
   checkAlive: (pid: number) => boolean,
-): Promise<void> {
-  const release = await acquirePruneLock(cacheRoot);
+): Promise<PinOutcome> {
+  const release = await acquirePruneLock(cacheRoot, checkAlive);
   if (!release) {
-    // Availability over strictness: failing an import is worse than a late
-    // prune, so pin anyway and skip pruning for this call.
-    await pinCacheEntry(cacheRoot, scope, cacheName);
-    return;
+    return "lock-busy";
   }
   try {
+    if (
+      !(await verifyPublishedEntry(path.join(cacheRoot, cacheName), cacheName))
+    ) {
+      return "missing";
+    }
     await pinCacheEntry(cacheRoot, scope, cacheName);
     const pinned = await collectPinnedCacheNames(cacheRoot, checkAlive);
     await pruneOldCaches(
@@ -838,6 +926,7 @@ async function pinAndPrune(
       pruneGraceMs,
       pinned,
     );
+    return "pinned";
   } finally {
     await release();
   }
@@ -870,8 +959,14 @@ async function generateAndPublish(
   if (await exists(path.join(outDir, ".complete"))) {
     // Another caller published this revision while we were queued. Pin it and
     // return only if it is still there under the lock.
-    if (await pinVerifiedCacheEntry(cacheRoot, scope, key, outDir)) {
+    const pin = await pinVerifiedCacheEntry(cacheRoot, scope, key, checkAlive);
+    if (pin === "pinned") {
       return { inputs, published: true };
+    }
+    if (pin === "lock-busy") {
+      // Regenerating while another process holds the lock only wastes work:
+      // the pin would fail again. Report a retryable miss instead.
+      return { inputs, published: false, lockBusy: true };
     }
   }
 
@@ -904,7 +999,7 @@ async function generateAndPublish(
     );
     if (recheckedKey !== key) {
       await rm(staging, { recursive: true, force: true });
-      return { inputs: recheck, published: false };
+      return { inputs: recheck, published: false, lockBusy: false };
     }
 
     const optionsKey = optionsFingerprint(generatorOptions);
@@ -914,7 +1009,7 @@ async function generateAndPublish(
       "utf8",
     );
     await publishStaging(staging, outDir);
-    await pinAndPrune(
+    const pin = await pinAndPrune(
       cacheRoot,
       scope,
       key,
@@ -924,6 +1019,13 @@ async function generateAndPublish(
       pruneGraceMs,
       checkAlive,
     );
+    if (pin !== "pinned") {
+      return {
+        inputs: recheck,
+        published: false,
+        lockBusy: pin === "lock-busy",
+      };
+    }
     return { inputs: recheck, published: true };
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
@@ -935,6 +1037,17 @@ async function generateAndPublish(
 function inputsKeptChanging(resolvedSpec: string): Error {
   return new Error(
     `Inputs for ${resolvedSpec} kept changing while generating; gave up after ${MAX_GENERATION_ATTEMPTS} attempts. Stop whichever process is rewriting the spec or its $ref files and retry.`,
+  );
+}
+
+/**
+ * Raised when the prune lock stayed busy for every attempt. Reported apart from
+ * `inputsKeptChanging` because nothing is rewriting the spec: another process
+ * (or a crashed one whose owner record is unreadable) holds the lock.
+ */
+function pruneLockBusy(resolvedSpec: string, cacheRoot: string): Error {
+  return new Error(
+    `Could not pin the generated cache for ${resolvedSpec}: ${path.join(cacheRoot, PRUNE_LOCK_DIR)} stayed busy for ${MAX_GENERATION_ATTEMPTS} attempts. Another process may still be generating or pruning; retry once it finishes.`,
   );
 }
 
@@ -965,6 +1078,12 @@ async function ensureGeneratedForInputs(
 
   let inputs = initialInputs;
   let attempts = 0;
+  // Cause of the last miss, so the exhausted-attempts error names the real one.
+  let lastMiss: "inputs" | "lock-busy" = "inputs";
+  const exhausted = (): Error =>
+    lastMiss === "lock-busy"
+      ? pruneLockBusy(resolvedSpec, cacheRoot)
+      : inputsKeptChanging(resolvedSpec);
 
   for (;;) {
     const key = cacheKey(
@@ -977,13 +1096,28 @@ async function ensureGeneratedForInputs(
     const outDir = path.join(cacheRoot, key);
 
     if (await exists(path.join(outDir, ".complete"))) {
-      if (await pinVerifiedCacheEntry(cacheRoot, scope, key, outDir)) {
+      const pin = await pinVerifiedCacheEntry(
+        cacheRoot,
+        scope,
+        key,
+        checkAlive,
+      );
+      if (pin === "pinned") {
         return {
           outDir,
           entryContent: inputs.entryContent,
           watchFiles: inputs.watchFiles,
           watchDirs: inputs.watchDirs,
         };
+      }
+      if (pin === "lock-busy") {
+        // Every miss must advance the attempt counter, or the loop would spin.
+        lastMiss = "lock-busy";
+        attempts += 1;
+        if (attempts >= MAX_GENERATION_ATTEMPTS) {
+          throw exhausted();
+        }
+        continue;
       }
       // `.complete` vanished while we waited for the lock: another process
       // pruned this revision, so fall through and rebuild it.
@@ -995,9 +1129,10 @@ async function ensureGeneratedForInputs(
       // The shared run may have retried under a different revision, so its
       // directory cannot be returned without checking it against ours.
       await running;
+      lastMiss = "inputs";
       attempts += 1;
-      if (attempts > MAX_GENERATION_ATTEMPTS) {
-        throw inputsKeptChanging(resolvedSpec);
+      if (attempts >= MAX_GENERATION_ATTEMPTS) {
+        throw exhausted();
       }
       inputs = await collectSpecInputs(resolvedSpec);
       continue;
@@ -1032,8 +1167,9 @@ async function ensureGeneratedForInputs(
       };
     }
 
+    lastMiss = outcome.lockBusy ? "lock-busy" : "inputs";
     if (attempts >= MAX_GENERATION_ATTEMPTS) {
-      throw inputsKeptChanging(resolvedSpec);
+      throw exhausted();
     }
     inputs = outcome.inputs;
   }
@@ -1256,16 +1392,35 @@ export async function buildFacade(
   return [...lines, ""].join("\n");
 }
 
-/** Files apical writes next to the per-operation and per-schema modules. */
+/**
+ * Files apical writes next to the per-operation and per-schema modules. They
+ * are support files on their own, so a directory holding only these is judged
+ * by what its `index.ts` re-exports.
+ */
 const SUPPORT_FILES = new Set(["index.ts", "runtime.ts"]);
 
+/**
+ * True when `directory` holds generated modules. A directory with only support
+ * files counts when its `index.ts` exports at least one name: a spec whose sole
+ * schema is called `runtime` produces `schemas/runtime.ts` plus an `index.ts`
+ * that re-exports it, and dropping it as "empty" would serve raw YAML instead.
+ * Best-effort: a missing or unreadable index reports no modules.
+ */
 async function hasModules(directory: string): Promise<boolean> {
+  let entries: string[];
   try {
-    const entries = await readdir(directory);
-    return entries.some((entry) => !SUPPORT_FILES.has(entry));
+    entries = await readdir(directory);
   } catch {
     return false;
   }
+  if (entries.some((entry) => !SUPPORT_FILES.has(entry))) {
+    return true;
+  }
+  if (!entries.includes("index.ts")) {
+    return false;
+  }
+  const exported = await readExportedNames(path.join(directory, "index.ts"));
+  return exported.size > 0;
 }
 
 async function producedModules(

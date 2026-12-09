@@ -27,14 +27,18 @@ export async function soldItems(): Promise<number | undefined> {
   return response.status === "200" ? response.parsed.data.sold : undefined;
 }
 
-// The compiler reads the spec, so mistakes in the call site are errors here and
-// not in a generated file nobody looks at.
+/* Compile-only assertions. The function is never called, so importing this
+ * module executes nothing, but tsc still checks every line: mistakes in the
+ * call site are errors here and not in a generated file nobody looks at. */
+function assertTypeContract(): void {
+  // @ts-expect-error petId is a bigint
+  void petstore.getPetById({ headers: { api_key: "x" }, path: { petId: "7" } });
 
-// @ts-expect-error petId is a bigint
-void petstore.getPetById({ headers: { api_key: "x" }, path: { petId: "7" } });
+  // @ts-expect-error the api_key header is required
+  void petstore.getPetById({ path: { petId: 7n } });
 
-// @ts-expect-error the api_key header is required
-void petstore.getPetById({ path: { petId: 7n } });
+  // @ts-expect-error the spec does not define a deletePet operation
+  void petstore.deletePet({ path: { petId: 7n } });
+}
 
-// @ts-expect-error the spec does not define a deletePet operation
-void petstore.deletePet({ path: { petId: 7n } });
+void assertTypeContract;

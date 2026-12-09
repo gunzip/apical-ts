@@ -109,6 +109,95 @@ describe("normalizeGeneratorOptions", () => {
     expect(fromArray.formatOverrides[0]!.importName).toBe("ClassOverride");
   });
 
+  it("rejects path overrides that Node would read as URL syntax", () => {
+    const catchError = (fn: () => unknown): unknown => {
+      try {
+        fn();
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+
+    const hashError = catchError(() =>
+      normalizeGeneratorOptions(
+        { formatOverrides: { TaxCode: "./src/Tax#Code.ts#TaxCode" } },
+        "/app",
+      ),
+    );
+    expect(hashError).toBeInstanceOf(OptionValidationError);
+    expect((hashError as OptionValidationError).message).toMatch(
+      /Tax#Code\.ts/,
+    );
+    expect((hashError as OptionValidationError).message).toMatch(/URL|#/);
+    expect((hashError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+      "TaxCode",
+    ]);
+
+    const queryError = catchError(() =>
+      normalizeGeneratorOptions(
+        { formatOverrides: { TaxCode: "./src/TaxCode.ts?v=1#TaxCode" } },
+        "/app",
+      ),
+    );
+    expect(queryError).toBeInstanceOf(OptionValidationError);
+    expect((queryError as OptionValidationError).message).toMatch(
+      /TaxCode\.ts\?v=1/,
+    );
+
+    const controlError = catchError(() =>
+      normalizeGeneratorOptions(
+        { formatOverrides: { TaxCode: "./src/Tax\u0000Code.ts#TaxCode" } },
+        "/app",
+      ),
+    );
+    expect(controlError).toBeInstanceOf(OptionValidationError);
+    expect((controlError as OptionValidationError).message).toMatch(
+      /control character/,
+    );
+  });
+
+  it("keeps module specifiers containing URL syntax working", () => {
+    const normalized = normalizeGeneratorOptions(
+      {
+        formatOverrides: [
+          {
+            format: "tax-code",
+            import: { kind: "module", specifier: "#tax/code" },
+            importName: "TaxCode",
+          },
+          {
+            format: "uuid",
+            import: { kind: "module", specifier: "zod" },
+            importName: "Uuid",
+          },
+        ],
+      },
+      "/app",
+    );
+
+    expect(
+      normalized.formatOverrides.map((entry) => [entry.format, entry.import]),
+    ).toEqual([
+      ["tax-code", { kind: "module", specifier: "#tax/code" }],
+      ["uuid", { kind: "module", specifier: "zod" }],
+    ]);
+  });
+
+  it("ignores # in base directory names when checking override imports", () => {
+    const baseDir = path.resolve("/project#dir");
+    const normalized = normalizeGeneratorOptions(
+      { formatOverrides: { TaxCode: "./src/TaxCode.ts" } },
+      baseDir,
+    );
+
+    expect(normalized.formatOverrides[0]!.import).toEqual({
+      kind: "path",
+      path: path.resolve(baseDir, "./src/TaxCode.ts"),
+    });
+  });
+
   it("sorts formatOverrides deterministically regardless of key order", () => {
     const left = normalizeGeneratorOptions({
       formatOverrides: {

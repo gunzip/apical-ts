@@ -21,7 +21,6 @@ import {
   defaultCacheRoot,
   ensureGenerated,
   isProcessAlive,
-  LEASE_TTL_MS,
   resolveCraftEntry,
   withStdoutSuppressed,
   type GenerateFn,
@@ -92,10 +91,10 @@ function fakeClientGenerate(): GenerateFn {
   };
 }
 
-/** Ages every reader lease past `LEASE_TTL_MS`, as an exited reader would. */
+/** Ages every reader lease, proving liveness no longer depends on its mtime. */
 async function expireLeases(cacheRoot: string): Promise<void> {
   const readers = path.join(cacheRoot, ".readers");
-  const past = new Date(Date.now() - LEASE_TTL_MS - 60_000);
+  const past = new Date(Date.now() - 60 * 60 * 1000);
   for (const entry of await readdir(readers)) {
     await utimes(path.join(readers, entry), past, past);
   }
@@ -105,6 +104,15 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+async function exists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 afterEach(async () => {
@@ -207,18 +215,26 @@ describe("isProcessAlive", () => {
 });
 
 describe("defaultCacheRoot", () => {
-  it("puts the cache next to the spec", () => {
+  it("puts the cache next to a project-local spec", () => {
     vi.stubEnv("APICAL_CACHE_DIR", "");
 
-    expect(defaultCacheRoot("/app/specs/petstore.yaml")).toBe(
+    expect(defaultCacheRoot("/app/specs/petstore.yaml", "/app")).toBe(
       "/app/specs/.apical",
+    );
+  });
+
+  it("uses the project cache for a spec outside the project", () => {
+    vi.stubEnv("APICAL_CACHE_DIR", "");
+
+    expect(defaultCacheRoot("/work/specs/api.yaml", "/work/app")).toBe(
+      path.resolve("/work/app", ".apical"),
     );
   });
 
   it("honours APICAL_CACHE_DIR and resolves relative overrides from baseDir", () => {
     vi.stubEnv("APICAL_CACHE_DIR", "/tmp/apical-cache");
 
-    expect(defaultCacheRoot("/app/specs/petstore.yaml")).toBe(
+    expect(defaultCacheRoot("/app/specs/petstore.yaml", "/app")).toBe(
       "/tmp/apical-cache",
     );
 
@@ -570,6 +586,7 @@ describe("ensureGenerated", () => {
     const relativeSpec = path.relative(process.cwd(), spec);
 
     const outDir = await ensureGenerated(relativeSpec, {
+      baseDir: directory,
       generate: fakeGenerate(),
     });
 
@@ -717,12 +734,12 @@ describe("ensureGenerated", () => {
       leases.some((entry) => entry.endsWith(`.${path.basename(secondA)}`)),
     ).toBe(true);
 
-    // Once the leases expire, the superseded revisions are collected.
-    await expireLeases(cacheDir);
+    // Once this process looks gone, the superseded revisions are collected.
     await writeFile(specA, "openapi: 3.0.4\n# v3\n", "utf8");
     const thirdA = await ensureGenerated(specA, {
       cacheDir,
       generate: fakeGenerate(),
+      isProcessAlive: () => false,
       pruneGraceMs: 0,
     });
 
@@ -763,15 +780,15 @@ describe("ensureGenerated", () => {
     });
 
     expect(changedA).not.toBe(outA);
-    // `outA` stays leased by this process, so it survives until the lease ages.
+    // `outA` stays leased by this live process, so it survives pruning.
     await expect(stat(outA)).resolves.toBeTruthy();
     await expect(stat(outB)).resolves.toBeTruthy();
 
-    await expireLeases(cacheDir);
     await writeFile(specA, "openapi: 3.0.4\n# changed again\n", "utf8");
     await ensureGenerated(specA, {
       cacheDir,
       generate: fakeGenerate(),
+      isProcessAlive: () => false,
       pruneGraceMs: 0,
     });
 
@@ -870,12 +887,13 @@ describe("ensureGenerated", () => {
       "utf8",
     );
 
-    // Age the leases so the superseded revisions become prunable again.
-    await expireLeases(cacheDir);
+    // Treat this process's leases as abandoned so superseded revisions become
+    // prunable again.
     await writeFile(specA, "openapi: 3.0.4\n# v3\n", "utf8");
     const thirdA = await ensureGenerated(specA, {
       cacheDir,
       generate: fakeGenerate(),
+      isProcessAlive: () => false,
       pruneGraceMs: 0,
     });
 
@@ -928,7 +946,7 @@ describe("ensureGenerated", () => {
     await expect(stat(pinned)).rejects.toThrow();
   });
 
-  it("treats a lease older than its lifetime as unpinned and removes it", async () => {
+  it("keeps a live process's lease regardless of its age", async () => {
     const directory = await tempDir();
     const cacheDir = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n# v1\n");
@@ -937,6 +955,14 @@ describe("ensureGenerated", () => {
       cacheDir,
       generate: fakeGenerate(),
     });
+    const readers = path.join(cacheDir, ".readers");
+    const leased = async (): Promise<boolean> =>
+      (await readdir(readers)).some((entry) =>
+        entry.endsWith(`.${path.basename(pinned)}`),
+      );
+    expect(await leased()).toBe(true);
+
+    // A long-lived reader keeps its revision however old the lease file is.
     await expireLeases(cacheDir);
 
     await writeFile(spec, "openapi: 3.0.4\n# v2\n", "utf8");
@@ -947,11 +973,8 @@ describe("ensureGenerated", () => {
     });
 
     expect(newer).not.toBe(pinned);
-    await expect(stat(pinned)).rejects.toThrow();
-    const leases = await readdir(path.join(cacheDir, ".readers"));
-    expect(
-      leases.some((entry) => entry.endsWith(`.${path.basename(pinned)}`)),
-    ).toBe(false);
+    await expect(stat(pinned)).resolves.toBeTruthy();
+    expect(await leased()).toBe(true);
   });
 
   it("removes the lease of a process that no longer exists", async () => {
@@ -1016,6 +1039,79 @@ describe("ensureGenerated", () => {
 
     expect(result).toBe(outDir);
     expect(generate.calls).toHaveLength(1);
+    await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
+  });
+
+  it("recovers a prune lock whose recorded owner is gone instead of waiting out the age limit", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const lockDir = path.join(cacheDir, ".prune-lock");
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(
+      path.join(lockDir, "owner"),
+      JSON.stringify({ pid: 98765 }),
+      "utf8",
+    );
+
+    const started = Date.now();
+    await ensureGenerated(spec, {
+      cacheDir,
+      generate: fakeGenerate(),
+      isProcessAlive: () => false,
+      pruneGraceMs: 0,
+    });
+
+    expect(Date.now() - started).toBeLessThan(900);
+    await expect(stat(lockDir)).rejects.toThrow();
+  });
+
+  it("fails with a prune-lock error instead of returning an unpinned directory", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const lockDir = path.join(cacheDir, ".prune-lock");
+    await mkdir(lockDir, { recursive: true });
+    await writeFile(
+      path.join(lockDir, "owner"),
+      JSON.stringify({ pid: process.pid }),
+      "utf8",
+    );
+
+    await expect(
+      ensureGenerated(spec, { cacheDir, generate: fakeGenerate() }),
+    ).rejects.toThrow(/\.prune-lock[\s\S]*retry/);
+  }, 20_000);
+
+  it("regenerates a publication whose entry is pruned before the pin", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const content = "openapi: 3.0.4\n";
+    const spec = await specFile(directory, content);
+    const outDir = cacheDirFor(cacheDir, spec, content);
+    const lockDir = path.join(cacheDir, ".prune-lock");
+    await mkdir(lockDir, { recursive: true });
+
+    const generate = fakeGenerate();
+    const pending = ensureGenerated(spec, {
+      cacheDir,
+      generate,
+      pruneGraceMs: 0,
+    });
+
+    // Let the publication land, then delete it the way a concurrent pruner
+    // would while the pin waits for the lock.
+    for (let poll = 0; poll < 200; poll += 1) {
+      if (await exists(path.join(outDir, ".complete"))) {
+        break;
+      }
+      await delay(5);
+    }
+    await rm(outDir, { recursive: true, force: true });
+    await rm(lockDir, { recursive: true, force: true });
+
+    await expect(pending).resolves.toBe(outDir);
+    expect(generate.calls).toHaveLength(2);
     await expect(stat(path.join(outDir, ".complete"))).resolves.toBeTruthy();
   });
 
@@ -1269,6 +1365,7 @@ describe("buildFacade", () => {
     await writeFile(spec, content, "utf8");
 
     const module = await buildVirtualModuleWithDeps(spec, {
+      baseDir: root,
       generate: fakeClientGenerate(),
     });
 
@@ -1368,6 +1465,37 @@ describe("buildFacade", () => {
     expect(module).toContain("schemas/index.ts");
     expect(module).not.toContain("client/index.ts");
     expect(module).not.toContain("client/runtime.ts");
+  });
+
+  it("keeps a spec whose only schema is named runtime through the real pipeline", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const content = [
+      "openapi: 3.0.4",
+      "info: { title: RuntimeOnly, version: 1.0.0 }",
+      "paths: {}",
+      "components:",
+      "  schemas:",
+      "    runtime:",
+      "      type: string",
+      "",
+    ].join("\n");
+    const spec = await specFile(directory, content);
+
+    const module = await buildVirtualModuleWithDeps(spec, { cacheDir });
+
+    expect(module.code).not.toContain("export default");
+    expect(module.code).toContain("schemas/index.ts");
+
+    const outDir = cacheDirFor(cacheDir, spec, content);
+    const index = await readFile(
+      path.join(outDir, "schemas", "index.ts"),
+      "utf8",
+    );
+    expect(index).toMatch(/\bruntime\b/);
+    await expect(
+      stat(path.join(outDir, "schemas", "runtime.ts")),
+    ).resolves.toBeTruthy();
   });
 });
 
