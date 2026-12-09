@@ -5,7 +5,7 @@
   "description": "Import an OpenAPI spec straight from TypeScript with @apical-ts/content-mapper.",
   "type": "module",
   "scripts": {
-    "mapper": "pnpm --filter @apical-ts/content-mapper build",
+    "mapper": "pnpm --filter @apical-ts/content-mapper... build",
     "check": "pnpm mapper && tsc --noEmit --runExternalCode",
     "typecheck:code": "tsc --noEmit --runExternalCode",
     "demo": "pnpm mapper && node --import @apical-ts/content-mapper/register ./src/runtime.ts",

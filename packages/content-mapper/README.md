@@ -210,13 +210,45 @@ await esbuild.build({
 });
 ```
 
-**Vite and Rollup**:
+**Vite**:
 
 ```js
 import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
 
 export default defineConfig({ plugins: [apicalOasRollup()] });
 ```
+
+**Rollup**:
+
+`apicalOasRollup()` serves TypeScript: the facade re-exports the generated
+`<cacheDir>/<hash>/**/*.ts` files, which contain interfaces and type-only
+imports. Rollup has no TypeScript transform of its own, so a standalone Rollup
+build needs a transform plugin whose `include` also matches the spec ids.
+
+```js
+// rollup.config.js
+import esbuild from "rollup-plugin-esbuild";
+import { apicalOasRollup } from "@apical-ts/content-mapper/plugin";
+
+export default {
+  input: "src/main.ts",
+  output: { dir: "dist", format: "esm" },
+  plugins: [
+    apicalOasRollup(),
+    esbuild({
+      include: ["src/**/*.ts", "**/*.yaml", "**/.apical/**/*.ts"],
+      // The spec id still ends in .yaml, so esbuild needs to be told
+      // to parse it as TypeScript.
+      loaders: { ".yaml": "ts" },
+    }),
+  ],
+};
+```
+
+`@rollup/plugin-typescript` is not a substitute: it compiles files it reads from
+disk in its own `load` hook, so it never sees code another plugin serves.
+`vite build` needs no extra configuration, because Vite transforms the
+TypeScript the plugin serves.
 
 **Vitest**:
 

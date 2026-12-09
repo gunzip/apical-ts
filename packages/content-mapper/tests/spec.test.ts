@@ -4,11 +4,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  documentLooksLikeOpenApi,
   isOpenApiDocument,
   isOpenApiFile,
   isSpecId,
   matchesSpecFilter,
   moduleSpecifier,
+  parseYamlDocument,
+  readSpecFile,
   resolveSpecPath,
 } from "../src/spec.js";
 
@@ -96,6 +99,91 @@ describe("isOpenApiDocument", () => {
     expect(isOpenApiDocument("- item1\n- item2\n")).toBe(false);
     expect(isOpenApiDocument('{"name": "config"}')).toBe(false);
   });
+
+  it("accepts numeric versions parsed by the default YAML schema", () => {
+    expect(isOpenApiDocument("openapi: 3.1\ninfo:\n  title: Pet\n")).toBe(true);
+    expect(isOpenApiDocument("openapi: 3\ninfo: {}\n")).toBe(true);
+    expect(isOpenApiDocument("swagger: 2.0\ninfo:\n  title: Legacy\n")).toBe(
+      true,
+    );
+    expect(isOpenApiDocument("swagger: 2\ninfo: {}\n")).toBe(true);
+  });
+
+  it("rejects non-version values such as booleans and arbitrary strings", () => {
+    expect(isOpenApiDocument("openapi: true\ninfo: {}\n")).toBe(false);
+    expect(isOpenApiDocument("openapi: hello\ninfo: {}\n")).toBe(false);
+    expect(isOpenApiDocument('openapi: "hello"\ninfo: {}\n')).toBe(false);
+    expect(isOpenApiDocument("swagger: false\ninfo: {}\n")).toBe(false);
+  });
+
+  it("accepts explicitly tagged version values", () => {
+    expect(isOpenApiDocument("openapi: !!str 3.1.0\ninfo: {}\n")).toBe(true);
+    expect(isOpenApiDocument("swagger: !!str 2.0\ninfo: {}\n")).toBe(true);
+  });
+});
+
+describe("parseYamlDocument", () => {
+  it("parses explicit YAML tags instead of rejecting the document", () => {
+    expect(parseYamlDocument("count: !!int '3'\nname: !!str 42\n")).toEqual({
+      count: 3,
+      name: "42",
+    });
+  });
+
+  it("returns undefined for malformed or multi-document input", () => {
+    expect(parseYamlDocument("count: [1, 2\n")).toBeUndefined();
+    expect(parseYamlDocument("---\nfoo: 1\n---\nbar: 2\n")).toBeUndefined();
+  });
+});
+
+describe("documentLooksLikeOpenApi", () => {
+  it("recognizes parsed OpenAPI objects", () => {
+    expect(documentLooksLikeOpenApi({ openapi: "3.0.4" })).toBe(true);
+    expect(documentLooksLikeOpenApi({ openapi: 3.1 })).toBe(true);
+    expect(documentLooksLikeOpenApi({ swagger: 2 })).toBe(true);
+    expect(documentLooksLikeOpenApi({ info: {} })).toBe(false);
+    expect(documentLooksLikeOpenApi(null)).toBe(false);
+    expect(documentLooksLikeOpenApi([{ openapi: "3.0.4" }])).toBe(false);
+  });
+});
+
+describe("readSpecFile", () => {
+  it("returns the raw content and the parsed document, memoized per revision", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "petstore.yaml");
+    const content = "\uFEFFopenapi: 3.1\ninfo:\n  title: Pet\n";
+    await writeFile(file, content, "utf8");
+
+    const parsed = await readSpecFile(file);
+
+    expect(parsed.content).toBe(content);
+    expect(documentLooksLikeOpenApi(parsed.document)).toBe(true);
+    expect(parsed.size).toBe(Buffer.byteLength(content));
+    expect(parsed.mtimeMs).toBeGreaterThan(0);
+    await expect(readSpecFile(file)).resolves.toBe(parsed);
+  });
+
+  it("re-reads the file when the revision changes", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "petstore.yaml");
+    await writeFile(file, "openapi: 3.0.4\n", "utf8");
+    await expect(readSpecFile(file)).resolves.toMatchObject({
+      content: "openapi: 3.0.4\n",
+    });
+
+    await writeFile(file, "port: 3000\n", "utf8");
+
+    const updated = await readSpecFile(file);
+    expect(updated.content).toBe("port: 3000\n");
+    expect(documentLooksLikeOpenApi(updated.document)).toBe(false);
+  });
+
+  it("rejects missing files", async () => {
+    const dir = await tempDir();
+    await expect(
+      readSpecFile(path.join(dir, "missing.yaml")),
+    ).rejects.toThrow();
+  });
 });
 
 describe("isOpenApiFile", () => {
@@ -131,6 +219,20 @@ describe("matchesSpecFilter", () => {
       }),
     ).toBe(false);
   });
+
+  it("evaluates global and sticky matchers from index zero every time", () => {
+    const include = /\.openapi\.ya?ml$/g;
+
+    expect(matchesSpecFilter("/app/a.openapi.yaml", { include })).toBe(true);
+    expect(matchesSpecFilter("/app/b.openapi.yaml", { include })).toBe(true);
+    expect(include.lastIndex).toBe(0);
+
+    const exclude = /\/fixtures\//y;
+    exclude.lastIndex = 42;
+
+    expect(matchesSpecFilter("/app/fixtures/x.yaml", { exclude })).toBe(false);
+    expect(exclude.lastIndex).toBe(42);
+  });
 });
 
 describe("resolveSpecPath", () => {
@@ -161,5 +263,20 @@ describe("moduleSpecifier", () => {
     expect(
       moduleSpecifier("/app/src/petstore.yaml", "/app/.apical/abc/index.ts"),
     ).toBe("../.apical/abc/index.ts");
+  });
+
+  it("keeps raw paths by default and encodes them for URL resolvers", () => {
+    const from = "/app/petstore.yaml";
+    const target = "/app/.apical/50% off/c#d/q?x/index.ts";
+
+    expect(moduleSpecifier(from, target)).toBe(
+      "./.apical/50% off/c#d/q?x/index.ts",
+    );
+    expect(moduleSpecifier(from, target, { url: true })).toBe(
+      "./.apical/50%25%20off/c%23d/q%3Fx/index.ts",
+    );
+    expect(moduleSpecifier(from, "/app/.apical/abc/index.ts", {})).toBe(
+      "./.apical/abc/index.ts",
+    );
   });
 });

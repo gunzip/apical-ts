@@ -66,6 +66,49 @@ describe("normalizeGeneratorOptions", () => {
     ]);
   });
 
+  it("infers import names with @apical-ts/craft's canonical sanitization", () => {
+    const normalized = normalizeGeneratorOptions(
+      {
+        formatOverrides: {
+          class: "./class.ts",
+          tax: "./tax-code.ts",
+          "numeric-path": "./123-tax-code.ts",
+        },
+      },
+      "/app",
+    );
+
+    expect(
+      normalized.formatOverrides.map((entry) => [
+        entry.format,
+        entry.importName,
+      ]),
+    ).toEqual([
+      ["class", "ClassSchema"],
+      ["numeric-path", "_123TaxCode"],
+      ["tax", "TaxCode"],
+    ]);
+  });
+
+  it("keeps explicit importName and #export overrides over inference", () => {
+    const fromPath = normalizeGeneratorOptions(
+      { formatOverrides: { class: "./class.ts#ClassOverride" } },
+      "/app",
+    );
+    expect(fromPath.formatOverrides[0]!.importName).toBe("ClassOverride");
+
+    const fromArray = normalizeGeneratorOptions({
+      formatOverrides: [
+        {
+          format: "class",
+          import: { kind: "path", path: "./class.ts" },
+          importName: "ClassOverride",
+        },
+      ],
+    });
+    expect(fromArray.formatOverrides[0]!.importName).toBe("ClassOverride");
+  });
+
   it("sorts formatOverrides deterministically regardless of key order", () => {
     const left = normalizeGeneratorOptions({
       formatOverrides: {

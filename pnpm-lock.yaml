@@ -503,6 +503,9 @@ importers:
 
   packages/content-mapper:
     dependencies:
+      '@apical-ts/core-utils':
+        specifier: workspace:^
+        version: link:../core-utils
       '@apical-ts/craft':
         specifier: workspace:^
         version: link:../../apps/craft

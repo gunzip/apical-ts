@@ -92,9 +92,12 @@ export async function load(
       const filePath = fileURLToPath(parsed);
       if (await isOpenApiFile(filePath)) {
         const source = await withStdoutSuppressed(() =>
-          hookOptions
-            ? buildVirtualModule(filePath, hookOptions)
-            : buildVirtualModule(filePath),
+          buildVirtualModule(filePath, {
+            ...hookOptions,
+            // Node resolves specifiers as URLs, so path segments in the
+            // generated imports must be percent-encoded.
+            urlSpecifiers: true,
+          }),
         );
         return { format: "module", shortCircuit: true, source };
       }

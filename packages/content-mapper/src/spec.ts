@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -11,6 +11,8 @@ export const SPEC_EXTENSION_PATTERN = /\.ya?ml$/i;
 
 const RAW_VERSION_PATTERN = /^\d+\.\d+(?:\.\d+)?(?:-[\w.-]+)?$/;
 
+const PARSED_FILE_CACHE_LIMIT = 256;
+
 export type PathMatcher = RegExp | ((filePath: string) => boolean);
 
 export interface SpecFilter {
@@ -19,6 +21,16 @@ export interface SpecFilter {
   /** Restrict OpenAPI handling to `.yaml`/`.yml` paths matching this pattern or predicate. */
   include?: PathMatcher;
 }
+
+/** One parsed spec/fragment file, memoized on (path, mtimeMs, size). */
+export interface ParsedSpecFile {
+  content: string;
+  document: unknown;
+  mtimeMs: number;
+  size: number;
+}
+
+const parsedFileCache = new Map<string, ParsedSpecFile>();
 
 /**
  * Whether an import specifier should be resolved as an OpenAPI document.
@@ -33,8 +45,60 @@ export function isSpecId(id: string): boolean {
   return SPEC_EXTENSIONS.has(path.extname(id).toLowerCase());
 }
 
+/**
+ * Reads and parses a spec/fragment file, memoized on `(path, mtimeMs, size)`.
+ * Always re-stats so edits are picked up, and reuses the parse when the file is
+ * unchanged. Bounded, oldest entry evicted first.
+ */
+export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
+  const resolved = path.resolve(filePath);
+  const stats = await stat(resolved);
+  const cached = parsedFileCache.get(resolved);
+  if (
+    cached &&
+    cached.mtimeMs === stats.mtimeMs &&
+    cached.size === stats.size
+  ) {
+    // Refresh recency so the bounded cache evicts genuinely cold entries.
+    parsedFileCache.delete(resolved);
+    parsedFileCache.set(resolved, cached);
+    return cached;
+  }
+
+  const content = await readFile(resolved, "utf8");
+  const parsed: ParsedSpecFile = {
+    content,
+    document: parseYamlDocument(content),
+    mtimeMs: stats.mtimeMs,
+    size: stats.size,
+  };
+  parsedFileCache.delete(resolved);
+  parsedFileCache.set(resolved, parsed);
+  while (parsedFileCache.size > PARSED_FILE_CACHE_LIMIT) {
+    const oldest = parsedFileCache.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    parsedFileCache.delete(oldest);
+  }
+  return parsed;
+}
+
 function matchesPath(filePath: string, matcher: PathMatcher): boolean {
-  return matcher instanceof RegExp ? matcher.test(filePath) : matcher(filePath);
+  if (!(matcher instanceof RegExp)) {
+    return matcher(filePath);
+  }
+  if (!matcher.global && !matcher.sticky) {
+    return matcher.test(filePath);
+  }
+  /*
+   * `g`/`y` matchers keep state in `lastIndex`, so a second check would resume
+   * mid-string and disagree with the first one. Test a clone without those
+   * flags: every match scans from index zero and the caller's regex is never
+   * mutated.
+   */
+  const flags = matcher.flags.replace(/[gy]/g, "");
+  return new RegExp(matcher.source, flags).test(filePath);
 }
 
 /**
@@ -54,20 +118,50 @@ export function matchesSpecFilter(
 }
 
 /**
- * Parses a single YAML (or JSON-in-YAML) document using `FAILSAFE_SCHEMA`, so
- * unquoted scalars like `swagger: 2.0` stay strings and unsafe JS tags are
- * rejected. Returns `undefined` for malformed or multi-document inputs.
+ * Parses a single YAML (or JSON-in-YAML) document using the default js-yaml
+ * schema, so explicit tags (`!!int`, `!!str`) parse like they do in
+ * `@apical-ts/craft`. The default schema does not construct arbitrary JS types.
+ * Returns `undefined` for malformed or multi-document inputs.
  */
 export function parseYamlDocument(content: string): unknown {
   const withoutBom = content.replace(/^\uFEFF/, "");
   try {
     return yaml.load(withoutBom, {
       json: true,
-      schema: yaml.FAILSAFE_SCHEMA,
+      schema: yaml.DEFAULT_SCHEMA,
     });
   } catch {
     return undefined;
   }
+}
+
+/*
+ * The default schema resolves `openapi: 3.1` and `swagger: 2.0` to numbers,
+ * while `openapi: 3.0.4` stays a string. Both shapes are valid versions;
+ * booleans, objects and arbitrary strings are not.
+ */
+function isOpenApiVersion(version: unknown): boolean {
+  if (typeof version === "number") {
+    return Number.isFinite(version) && version >= 1;
+  }
+  return typeof version === "string" && RAW_VERSION_PATTERN.test(version);
+}
+
+/** True when the parsed document is an OpenAPI 2.0/3.0/3.1 document. */
+export function documentLooksLikeOpenApi(document: unknown): boolean {
+  if (
+    typeof document !== "object" ||
+    document === null ||
+    Array.isArray(document)
+  ) {
+    return false;
+  }
+  const version = Object.hasOwn(document, "openapi")
+    ? Reflect.get(document, "openapi")
+    : Object.hasOwn(document, "swagger")
+      ? Reflect.get(document, "swagger")
+      : undefined;
+  return isOpenApiVersion(version);
 }
 
 /**
@@ -78,26 +172,18 @@ export function parseYamlDocument(content: string): unknown {
  * non-OpenAPI `.yaml` files (configs, fixtures, `$ref` fragments).
  */
 export function isOpenApiDocument(content: string): boolean {
-  const parsed = parseYamlDocument(content);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return false;
-  }
-  const version = Object.hasOwn(parsed, "openapi")
-    ? Reflect.get(parsed, "openapi")
-    : Object.hasOwn(parsed, "swagger")
-      ? Reflect.get(parsed, "swagger")
-      : undefined;
-  return typeof version === "string" && RAW_VERSION_PATTERN.test(version);
+  return documentLooksLikeOpenApi(parseYamlDocument(content));
 }
 
 /**
  * Returns true when `filePath` exists on disk and contains an OpenAPI/Swagger
  * document header. Non-existent paths and non-OpenAPI YAML files return false.
+ * Reuses `readSpecFile`, so each revision is read and parsed once.
  */
 export async function isOpenApiFile(filePath: string): Promise<boolean> {
   try {
-    const content = await readFile(filePath, "utf8");
-    return isOpenApiDocument(content);
+    const { document } = await readSpecFile(filePath);
+    return documentLooksLikeOpenApi(document);
   } catch {
     return false;
   }
@@ -118,12 +204,29 @@ export function resolveSpecPath(
   return path.resolve(base, source);
 }
 
-/** Relative import specifier, always prefixed so it stays relative. */
-export function moduleSpecifier(fromFile: string, targetFile: string): string {
+/**
+ * Relative module specifier from `fromFile` to `targetFile`.
+ *
+ * `options.url` percent-encodes each path segment for URL-based resolvers (the
+ * Node ESM hook); the default keeps the raw relative path for Rollup/esbuild,
+ * which treat specifiers as literal filesystem paths.
+ */
+export function moduleSpecifier(
+  fromFile: string,
+  targetFile: string,
+  options: { url?: boolean } = {},
+): string {
   const rawRelative = path.relative(path.dirname(fromFile), targetFile);
   if (path.isAbsolute(rawRelative)) {
     return pathToFileURL(targetFile).href;
   }
   const relative = rawRelative.split(path.sep).join("/");
-  return relative.startsWith("../") ? relative : `./${relative}`;
+  const prefixed = relative.startsWith("../") ? relative : `./${relative}`;
+  if (!options.url) {
+    return prefixed;
+  }
+  return prefixed
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
 }

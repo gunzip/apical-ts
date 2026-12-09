@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,7 +21,11 @@ export interface SpecInputs {
    * itself), sorted deterministically by `relativePath`.
    */
   referencedFiles: SpecFileEntry[];
-  /** Existing local files involved in generation (entry + referenced files). */
+  /**
+   * Existing local files involved in generation (entry + referenced files),
+   * followed by the nearest existing directory of any missing `$ref` target, so
+   * creating it invalidates the build.
+   */
   watchFiles: string[];
 }
 
@@ -93,26 +97,32 @@ function resolveLocalRefTarget(
   return path.resolve(path.dirname(fromFile), decoded);
 }
 
+function parseDocument(content: string, filePath: string): unknown {
+  if (path.extname(filePath).toLowerCase() === ".json") {
+    try {
+      return JSON.parse(content.replace(/^\uFEFF/, ""));
+    } catch {
+      return undefined;
+    }
+  }
+  return parseYamlDocument(content);
+}
+
 /**
  * Extracts resolved local file paths referenced by external `$ref` pointers in
  * an OpenAPI YAML or JSON file. Internal `#/...` pointers and remote URLs are
  * ignored.
+ *
+ * `document` lets a caller that already parsed the same revision skip the
+ * parse; when it is omitted `content` is parsed here.
  */
 export function extractExternalRefs(
   content: string,
   filePath: string,
+  document?: unknown,
 ): string[] {
-  const isJson = path.extname(filePath).toLowerCase() === ".json";
-  let parsed: unknown;
-  if (isJson) {
-    try {
-      parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
-    } catch {
-      return [];
-    }
-  } else {
-    parsed = parseYamlDocument(content);
-  }
+  const parsed =
+    document === undefined ? parseDocument(content, filePath) : document;
   const rawRefs = extractRefsFromObject(parsed);
 
   const seen = new Set<string>();
@@ -127,31 +137,68 @@ export function extractExternalRefs(
   return targets;
 }
 
+/*
+ * Nearest directory at or above `filePath` that exists on disk. Watching it
+ * makes creating a missing `$ref` target invalidate the build, even when the
+ * target sits in a directory that does not exist yet.
+ */
+async function nearestExistingDirectory(
+  filePath: string,
+): Promise<string | undefined> {
+  let current = path.dirname(filePath);
+  for (;;) {
+    try {
+      await stat(current);
+      return current;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return undefined;
+      }
+      current = parent;
+    }
+  }
+}
+
 /**
  * Reads `entryPath` and recursively collects all local files reachable through
  * external `$ref` pointers, so cache invalidation and bundler watch mode react
  * to changes in split specs.
+ *
+ * `preloadedContent` and `preloadedDocument` let a warm cache reuse the entry
+ * read/parse it already performed instead of repeating it per call site.
  */
 export async function collectSpecInputs(
   entryPath: string,
-  preloadedEntryContent?: Buffer,
+  preloadedContent?: Buffer,
+  preloadedDocument?: unknown,
 ): Promise<SpecInputs> {
   const resolvedEntry = path.resolve(entryPath);
   const entryDir = path.dirname(resolvedEntry);
-  const entryContent = preloadedEntryContent ?? (await readFile(resolvedEntry));
+  const entryContent = preloadedContent ?? (await readFile(resolvedEntry));
 
   const visited = new Set<string>([resolvedEntry]);
-  const queue: Array<{ content: Buffer; filePath: string }> = [
-    { content: entryContent, filePath: resolvedEntry },
+  const queue: Array<{
+    content: Buffer;
+    document?: unknown;
+    filePath: string;
+  }> = [
+    {
+      content: entryContent,
+      document: preloadedDocument,
+      filePath: resolvedEntry,
+    },
   ];
   const referencedFiles: SpecFileEntry[] = [];
   const watchFiles: string[] = [resolvedEntry];
+  const missingDirectories: string[] = [];
 
   while (queue.length > 0) {
     const current = queue.shift()!;
     const targets = extractExternalRefs(
       current.content.toString("utf8"),
       current.filePath,
+      current.document,
     );
     for (const target of targets) {
       if (visited.has(target)) {
@@ -180,7 +227,17 @@ export async function collectSpecInputs(
           filePath: target,
           relativePath,
         });
+        const directory = await nearestExistingDirectory(target);
+        if (directory && !missingDirectories.includes(directory)) {
+          missingDirectories.push(directory);
+        }
       }
+    }
+  }
+
+  for (const directory of missingDirectories) {
+    if (!watchFiles.includes(directory)) {
+      watchFiles.push(directory);
     }
   }
 

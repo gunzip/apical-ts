@@ -162,6 +162,34 @@ describe("extractExternalRefs", () => {
     ]);
   });
 
+  it("extracts $refs from fragments that use explicit YAML tags", () => {
+    const yaml = [
+      "type: object",
+      "properties:",
+      "  count: !!int '3'",
+      "  name: !!str 42",
+      "  owner:",
+      "    $ref: ./owner.yaml",
+    ].join("\n");
+
+    expect(extractExternalRefs(yaml, "/app/schemas/pet.yaml")).toEqual([
+      "/app/schemas/owner.yaml",
+    ]);
+  });
+
+  it("traverses a pre-parsed document instead of re-parsing the content", () => {
+    const content = "openapi: [not, terminated";
+    const document = {
+      openapi: "3.0.4",
+      components: { schemas: { Pet: { $ref: "./pet.yaml" } } },
+    };
+
+    expect(extractExternalRefs(content, "/app/openapi.yaml")).toEqual([]);
+    expect(extractExternalRefs(content, "/app/openapi.yaml", document)).toEqual(
+      ["/app/pet.yaml"],
+    );
+  });
+
   it("handles YAML anchors and aliases without infinite loops", () => {
     const yaml = [
       "openapi: 3.0.4",
@@ -218,7 +246,7 @@ describe("collectSpecInputs", () => {
     expect(inputs.watchFiles).toEqual([entry, pet, owner]);
   });
 
-  it("records missing $ref targets without throwing", async () => {
+  it("records missing $ref targets without throwing and watches their directory", async () => {
     const dir = await tempDir();
     const entry = path.join(dir, "openapi.yaml");
     await writeFile(
@@ -236,6 +264,68 @@ describe("collectSpecInputs", () => {
         relativePath: "missing.yaml",
       },
     ]);
-    expect(inputs.watchFiles).toEqual([entry]);
+    // The directory is watched so creating the file invalidates the build.
+    expect(inputs.watchFiles).toEqual([entry, dir]);
+  });
+
+  it("watches the nearest existing directory above a missing target", async () => {
+    const dir = await tempDir();
+    await mkdir(path.join(dir, "schemas"), { recursive: true });
+    const entry = path.join(dir, "openapi.yaml");
+    await writeFile(
+      entry,
+      [
+        "openapi: 3.0.4",
+        "components:",
+        "  schemas:",
+        "    A:",
+        "      $ref: ./schemas/missing-a.yaml",
+        "    B:",
+        "      $ref: ./nowhere/deep/missing-b.yaml",
+        "    C:",
+        "      $ref: ./schemas/missing-c.yaml",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const inputs = await collectSpecInputs(entry);
+
+    expect(inputs.referencedFiles.map((file) => file.relativePath)).toEqual([
+      "nowhere/deep/missing-b.yaml",
+      "schemas/missing-a.yaml",
+      "schemas/missing-c.yaml",
+    ]);
+    expect(inputs.referencedFiles.every((file) => file.content === null)).toBe(
+      true,
+    );
+    // Existing directories are watched once each, appended after the entry file.
+    expect(inputs.watchFiles).toEqual([entry, path.join(dir, "schemas"), dir]);
+  });
+
+  it("reuses a preloaded entry document", async () => {
+    const dir = await tempDir();
+    const entry = path.join(dir, "openapi.yaml");
+    const pet = path.join(dir, "pet.yaml");
+    const content = "openapi: 3.0.4\n";
+    await writeFile(entry, content, "utf8");
+    await writeFile(pet, "type: object\n", "utf8");
+
+    const document = {
+      openapi: "3.0.4",
+      components: { schemas: { Pet: { $ref: "./pet.yaml" } } },
+    };
+
+    const fromContent = await collectSpecInputs(entry, Buffer.from(content));
+    expect(fromContent.referencedFiles).toEqual([]);
+
+    const fromDocument = await collectSpecInputs(
+      entry,
+      Buffer.from(content),
+      document,
+    );
+    expect(
+      fromDocument.referencedFiles.map((file) => file.relativePath),
+    ).toEqual(["pet.yaml"]);
+    expect(fromDocument.watchFiles).toEqual([entry, pet]);
   });
 });

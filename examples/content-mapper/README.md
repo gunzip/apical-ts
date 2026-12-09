@@ -39,6 +39,8 @@ running, not a type.
 Generation output lands in `.apical/` next to the spec. It is gitignored and
 rebuilt on demand; delete it with `pnpm clean`.
 
-Every command above rebuilds `packages/content-mapper` first (the `mapper`
-script), so you can edit the mapper sources and rerun without a separate build
-step.
+Every command above starts by running the `mapper` script, which builds
+`packages/content-mapper` together with its workspace dependencies
+(`@apical-ts/craft` and its generators) in topological order. That means a fresh
+checkout works without a separate build step, and you can edit any of those
+sources and rerun.

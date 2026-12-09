@@ -7,6 +7,7 @@ export {
   buildVirtualModuleWithDeps,
   ensureGenerated,
   type EnsureGeneratedOptions,
+  type VirtualModuleOptions,
   type VirtualModuleResult,
 } from "./generator.js";
 

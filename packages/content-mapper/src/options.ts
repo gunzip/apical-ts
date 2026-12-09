@@ -1,3 +1,4 @@
+import { sanitizeIdentifier } from "@apical-ts/core-utils";
 import path from "node:path";
 
 export type ExtraPropsMode = "strip" | "loose" | "strict";
@@ -57,6 +58,16 @@ function isFilePathSource(source: string): boolean {
   );
 }
 
+/**
+ * Infers the named export to import when the user omits `#<export>`.
+ *
+ * It delegates to `sanitizeIdentifier` from `@apical-ts/core-utils` and then
+ * promotes the result to PascalCase, which is exactly how
+ * `@apical-ts/craft` infers `--format` export names. Reusing that helper keeps
+ * the content mapper and the CLI producing identical generated types,
+ * including the `Schema` suffix applied to reserved keywords (`class` ->
+ * `ClassSchema`) and the `_` prefix for names starting with a digit.
+ */
 function inferImportName(importTarget: string): string {
   const exportSeparator = importTarget.lastIndexOf("#");
   const withoutExport =
@@ -65,29 +76,18 @@ function inferImportName(importTarget: string): string {
       : importTarget;
   const baseName = path.basename(withoutExport);
   const extension = path.extname(baseName);
-  const rawName = extension ? baseName.slice(0, -extension.length) : baseName;
+  const inferredBaseName = extension
+    ? baseName.slice(0, -extension.length)
+    : baseName;
 
-  const parts = rawName
-    .trim()
-    .replace(/[^a-zA-Z0-9_$]/g, "_")
-    .split(/[-_]+/)
-    .filter((part) => part.length > 0);
-
-  if (parts.length === 0) {
+  try {
+    const identifier = sanitizeIdentifier(inferredBaseName);
+    return identifier.charAt(0).toUpperCase() + identifier.slice(1);
+  } catch {
     throw new Error(
       `Unable to infer an export name from "${importTarget}". Append #<export> to specify it explicitly.`,
     );
   }
-
-  let identifier = parts[0]!;
-  for (let i = 1; i < parts.length; i += 1) {
-    const part = parts[i]!;
-    identifier += part.charAt(0).toUpperCase() + part.slice(1);
-  }
-  if (/^[0-9]/.test(identifier)) {
-    identifier = `_${identifier}`;
-  }
-  return identifier.charAt(0).toUpperCase() + identifier.slice(1);
 }
 
 function parseOverrideMapping(

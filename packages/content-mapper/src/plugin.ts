@@ -60,6 +60,8 @@ interface EsbuildResolveArgs {
   importer: string;
   path: string;
   resolveDir: string;
+  /** Query string esbuild split off the path, e.g. `?raw` for `"./spec.yaml?raw"`. */
+  suffix?: string;
 }
 
 interface EsbuildResolveOptions {
@@ -70,6 +72,8 @@ interface EsbuildResolveOptions {
 interface EsbuildLoadArgs {
   namespace: string;
   path: string;
+  /** Query string esbuild split off the path, e.g. `?raw` for `"./spec.yaml?raw"`. */
+  suffix?: string;
 }
 
 interface EsbuildLoadOptions {
@@ -149,13 +153,17 @@ async function loadOpenApiModule(
  *
  * Non-OpenAPI `.yaml`/`.yml` files (and files excluded by `options`) are left
  * untouched so other plugins or esbuild's default resolution can handle them.
+ * Imports carrying a query suffix (`./spec.yaml?raw`) are also left alone: the
+ * user asked for the raw file, not the generated client.
  */
 export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
   return {
     name: "apical-oas",
     setup(build) {
       build.onResolve({ filter: SPEC_EXTENSION_PATTERN }, async (args) => {
-        if (!isSpecId(args.path)) {
+        // esbuild moves `?raw` / `?url` out of `args.path` and into
+        // `args.suffix`, so `isSpecId` alone cannot see the query.
+        if (args.suffix || !isSpecId(args.path)) {
           return;
         }
         const resolved = args.resolveDir
@@ -183,6 +191,7 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
         { filter: SPEC_EXTENSION_PATTERN, namespace: "file" },
         async (args) => {
           if (
+            args.suffix ||
             !isSpecId(args.path) ||
             !matchesSpecFilter(args.path, options) ||
             !(await isOpenApiFile(args.path))
@@ -199,6 +208,20 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
 /**
  * Vite and Rollup. `moduleSideEffects: false` is what lets the bundler drop the
  * operations and schemas the application never calls.
+ *
+ * The plugin serves TypeScript, not JavaScript: the facade re-exports the
+ * generated `<cacheDir>/<hash>/**\/*.ts` files, which contain interfaces and
+ * type-only imports. Vite transforms them automatically. A standalone Rollup
+ * build MUST add a TypeScript transform whose `include` also matches the spec
+ * ids, for example `rollup-plugin-esbuild` with
+ * `include: ["**\/*.yaml", "**\/.apical/**\/*.ts"]` and
+ * `loaders: { ".yaml": "ts" }`. `@rollup/plugin-typescript` cannot do it: it
+ * compiles files from disk in its own `load` hook, so it never sees the module
+ * this plugin returns. See the "Rollup" section in the README.
+ *
+ * Rollup specifiers are literal paths, so they are not percent-encoded. Node's
+ * module hook resolves specifiers as URLs instead and passes
+ * `urlSpecifiers: true` to the generator.
  *
  * Non-OpenAPI `.yaml`/`.yml` files (and files excluded by `options`) return
  * `null` so other YAML plugins can still process them.

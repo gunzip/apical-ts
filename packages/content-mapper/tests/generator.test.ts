@@ -26,6 +26,7 @@ import {
   type GenerateInput,
 } from "../src/generator.js";
 import { normalizeGeneratorOptions } from "../src/options.js";
+import { moduleSpecifier } from "../src/spec.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
 
@@ -41,6 +42,18 @@ async function specFile(directory: string, content: string): Promise<string> {
   const target = path.join(directory, "spec.yaml");
   await writeFile(target, content, "utf8");
   return target;
+}
+
+/** Cache directory `ensureGenerated` uses for `specPath` with default options. */
+function cacheDirFor(
+  cacheDir: string,
+  specPath: string,
+  content = "openapi: 3.0.4\n",
+): string {
+  return path.join(
+    cacheDir,
+    cacheKey(content, craftVersion(), [], undefined, path.resolve(specPath)),
+  );
 }
 
 function fakeGenerate(): GenerateFn & { calls: string[] } {
@@ -78,6 +91,15 @@ describe("cacheKey", () => {
 
   it("is stable for the same input", () => {
     expect(cacheKey("a", "1.0.0")).toBe(cacheKey("a", "1.0.0"));
+  });
+
+  it("changes with the resolved spec path, so identical specs never share a cache directory", () => {
+    expect(cacheKey("a", "1.0.0", [], undefined, "/app/one.yaml")).not.toBe(
+      cacheKey("a", "1.0.0", [], undefined, "/app/two.yaml"),
+    );
+    expect(cacheKey("a", "1.0.0", [], undefined, "/app/one.yaml")).toBe(
+      cacheKey("a", "1.0.0", [], undefined, "/app/one.yaml"),
+    );
   });
 
   it("changes when a referenced $ref file changes or appears", () => {
@@ -343,7 +365,7 @@ describe("ensureGenerated", () => {
   it("does not clobber a cache completed by a concurrent process mid-generation", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
-    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const outDir = cacheDirFor(directory, spec);
 
     const result = await ensureGenerated(spec, {
       cacheDir: directory,
@@ -373,7 +395,7 @@ describe("ensureGenerated", () => {
   it("replaces an incomplete cache directory lacking the completion marker", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
-    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const outDir = cacheDirFor(directory, spec);
     await mkdir(outDir, { recursive: true });
     await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
 
@@ -390,7 +412,7 @@ describe("ensureGenerated", () => {
   it("reclaims a stale recovery lock encountered during publish", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
-    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const outDir = cacheDirFor(directory, spec);
     const lockDir = `${outDir}.recover-lock`;
     await mkdir(outDir, { recursive: true });
     await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
@@ -497,7 +519,7 @@ describe("ensureGenerated", () => {
   it("preserves cause when publishing fails due to a held recovery lock", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
-    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const outDir = cacheDirFor(directory, spec);
     const lockDir = `${outDir}.recover-lock`;
     await mkdir(outDir, { recursive: true });
     await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
@@ -559,6 +581,93 @@ describe("ensureGenerated", () => {
     await expect(stat(keptB)).resolves.toBeTruthy();
   });
 
+  it("keeps identical spec contents in separate cache directories", async () => {
+    const cacheDir = await tempDir();
+    const first = await tempDir();
+    const second = await tempDir();
+    const content = "openapi: 3.0.4\n";
+    const specA = await specFile(first, content);
+    const specB = await specFile(second, content);
+
+    const outA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+    const outB = await ensureGenerated(specB, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    expect(outA).not.toBe(outB);
+    expect(outA).toBe(cacheDirFor(cacheDir, specA, content));
+    expect(outB).toBe(cacheDirFor(cacheDir, specB, content));
+
+    // Editing one spec must not invalidate the other spec's cache.
+    await writeFile(specA, "openapi: 3.0.4\n# changed\n", "utf8");
+    const changedA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+      pruneGraceMs: 0,
+    });
+
+    expect(changedA).not.toBe(outA);
+    await expect(stat(outA)).rejects.toThrow();
+    await expect(stat(outB)).resolves.toBeTruthy();
+  });
+
+  it("regenerates when the inputs change while generation is running", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n# v1\n");
+    const stale = cacheDirFor(cacheDir, spec, "openapi: 3.0.4\n# v1\n");
+    const fresh = cacheDirFor(cacheDir, spec, "openapi: 3.0.4\n# v2\n");
+    const writes: string[] = [];
+
+    const outDir = await ensureGenerated(spec, {
+      cacheDir,
+      pruneGraceMs: 0,
+      generate: async (options: GenerateInput) => {
+        // Read the spec the way the real generator does, then let an edit land
+        // before this attempt publishes.
+        const seen = await readFile(spec, "utf8");
+        writes.push(seen);
+        await mkdir(options.output, { recursive: true });
+        await writeFile(path.join(options.output, "seen.txt"), seen, "utf8");
+        if (seen.includes("# v1")) {
+          await writeFile(spec, "openapi: 3.0.4\n# v2\n", "utf8");
+        }
+      },
+    });
+
+    expect(writes).toHaveLength(2);
+    expect(outDir).toBe(fresh);
+    expect(outDir).not.toBe(stale);
+    expect(await readFile(path.join(outDir, "seen.txt"), "utf8")).toContain(
+      "# v2",
+    );
+    await expect(stat(stale)).rejects.toThrow();
+  });
+
+  it("gives up when the inputs keep changing during generation", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n# 0\n");
+    let attempt = 0;
+
+    await expect(
+      ensureGenerated(spec, {
+        cacheDir,
+        generate: async (options: GenerateInput) => {
+          attempt += 1;
+          await mkdir(options.output, { recursive: true });
+          await writeFile(spec, `openapi: 3.0.4\n# ${attempt}\n`, "utf8");
+        },
+      }),
+    ).rejects.toThrow(/kept changing/);
+
+    expect(attempt).toBe(3);
+  });
+
   it("respects pruneGraceMs and never prunes a newer cache when an older run finishes later", async () => {
     const directory = await tempDir();
     const cacheDir = await tempDir();
@@ -608,6 +717,47 @@ describe("ensureGenerated", () => {
     await expect(stat(newerDir)).resolves.toBeTruthy();
   });
 
+  it("never prunes a cache directory a live cross-process reader still holds", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n# v1\n");
+
+    const pinned = await ensureGenerated(spec, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    // Pretend another live process is still reading `pinned`.
+    const readers = path.join(cacheDir, ".readers");
+    const [ownLease] = await readdir(readers);
+    const scope = ownLease!.split(".")[0]!;
+    const foreignLease = path.join(readers, `${scope}.98765`);
+    await writeFile(foreignLease, path.basename(pinned), "utf8");
+
+    await writeFile(spec, "openapi: 3.0.4\n# v2\n", "utf8");
+    const newer = await ensureGenerated(spec, {
+      cacheDir,
+      generate: fakeGenerate(),
+      pruneGraceMs: 0,
+      isProcessAlive: (pid) => pid === 98765,
+    });
+
+    expect(newer).not.toBe(pinned);
+    await expect(stat(pinned)).resolves.toBeTruthy();
+
+    // Once that reader is gone the superseded cache entry is collected.
+    await rm(foreignLease, { force: true });
+    await writeFile(spec, "openapi: 3.0.4\n# v3\n", "utf8");
+    await ensureGenerated(spec, {
+      cacheDir,
+      generate: fakeGenerate(),
+      pruneGraceMs: 0,
+      isProcessAlive: (pid) => pid === 98765,
+    });
+
+    await expect(stat(pinned)).rejects.toThrow();
+  });
+
   it("forwards extraProps and formatOverrides to the apical-ts pipeline", async () => {
     const directory = await tempDir();
     const taxCodePath = path.join(directory, "TaxCode.ts");
@@ -652,9 +802,28 @@ describe("ensureGenerated", () => {
   });
 });
 
+/** Write `files` (relative path => text) into `directory`. */
+async function writeTree(
+  directory: string,
+  files: Readonly<Record<string, string>>,
+): Promise<void> {
+  for (const [name, text] of Object.entries(files)) {
+    const target = path.join(directory, name);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, text, "utf8");
+  }
+}
+
+/** Extracted module specifiers from a generated facade. */
+function facadeSpecifiers(facade: string): string[] {
+  return [...facade.matchAll(/from (\S+);$/gm)].map(
+    (match) => JSON.parse(match[1]!) as string,
+  );
+}
+
 describe("buildFacade", () => {
-  it("re-exports the client, the schemas and the runtime config", () => {
-    const facade = buildFacade(
+  it("re-exports the client, the schemas and the runtime config", async () => {
+    const facade = await buildFacade(
       "/app/specs/petstore.yaml",
       "/app/specs/.apical/abc123",
     );
@@ -668,6 +837,82 @@ describe("buildFacade", () => {
         "",
       ].join("\n"),
     );
+  });
+
+  it("re-exports a colliding module as a namespace so no name is exported twice", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export interface GlobalConfig {}\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts":
+        "export interface GlobalConfig {}\nexport const globalConfig = {};\n",
+    });
+
+    const facade = await buildFacade(specPath, outDir);
+    const specifier = (target: string): string =>
+      JSON.stringify(moduleSpecifier(specPath, path.join(outDir, target)));
+
+    expect(facade).toBe(
+      [
+        "// Generated by @apical-ts/content-mapper. Do not edit.",
+        `export * from ${specifier("client/index.ts")};`,
+        `export * from ${specifier("schemas/index.ts")};`,
+        `export * as runtime from ${specifier("client/runtime.ts")};`,
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("disambiguates a namespace that would shadow a plain export", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts":
+        "export const runtime = 1;\nexport interface GlobalConfig {}\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+    });
+
+    const facade = await buildFacade(specPath, outDir);
+
+    expect(facade).toContain("export * as runtimeModule from ");
+    expect(facade).not.toContain("export * as runtime from ");
+  });
+
+  it("escapes an output directory containing quotes into a valid string literal", async () => {
+    const outDir = await tempDir();
+    const quoted = path.join(outDir, 'we"ird');
+
+    const facade = await buildFacade("/app/specs/petstore.yaml", quoted);
+    const specifiers = facadeSpecifiers(facade);
+
+    expect(specifiers).toHaveLength(3);
+    expect(specifiers[0]!.endsWith('/we"ird/client/index.ts')).toBe(true);
+  });
+
+  it("rejects a URL-special output directory when specifiers are literal paths", async () => {
+    const outDir = await tempDir();
+
+    for (const character of ["#", "?"]) {
+      const target = path.join(outDir, `hash${character}dir`);
+      await expect(
+        buildFacade("/app/specs/petstore.yaml", target),
+      ).rejects.toThrow(/cacheDir/);
+    }
+  });
+
+  it("percent-encodes URL-special output directories for URL resolvers", async () => {
+    const outDir = await tempDir();
+    const target = path.join(outDir, "hash#dir");
+
+    const facade = await buildFacade("/app/specs/petstore.yaml", target, {
+      urlSpecifiers: true,
+    });
+    const specifier = facadeSpecifiers(facade)[0]!;
+
+    expect(specifier).toContain("hash%23dir");
+    expect(specifier).not.toContain("hash#dir");
   });
 
   it("points at files the generator actually writes", async () => {

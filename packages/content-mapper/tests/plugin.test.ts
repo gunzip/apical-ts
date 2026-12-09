@@ -42,12 +42,21 @@ interface ResolveResult {
 }
 
 interface CapturedPlugin {
-  load?: (args: { namespace: string; path: string }) => unknown;
-  loadFile?: (args: { namespace: string; path: string }) => unknown;
+  load?: (args: {
+    namespace: string;
+    path: string;
+    suffix?: string;
+  }) => unknown;
+  loadFile?: (args: {
+    namespace: string;
+    path: string;
+    suffix?: string;
+  }) => unknown;
   resolve?: (args: {
     importer: string;
     path: string;
     resolveDir: string;
+    suffix?: string;
   }) => unknown;
 }
 
@@ -130,6 +139,36 @@ describe("apicalOas (esbuild)", () => {
         resolveDir: "/app/src",
       }),
     ).resolves.toBeUndefined();
+  });
+
+  it("ignores ?raw/?url requests even though esbuild reports the suffix separately from the path", async () => {
+    const plugin = setupEsbuild();
+    const specPath = path.join(cacheDir, "petstore.yaml");
+    await writeFile(specPath, await readFile(FIXTURE, "utf8"), "utf8");
+    const resolveArgs = {
+      importer: path.join(cacheDir, "main.ts"),
+      path: "./petstore.yaml",
+      resolveDir: cacheDir,
+    };
+
+    await expect(
+      plugin.resolve!({ ...resolveArgs, suffix: "?raw" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      plugin.resolve!({ ...resolveArgs, suffix: "?url" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      plugin.resolve!({ ...resolveArgs, suffix: "" }),
+    ).resolves.toEqual({ namespace: "apical-oas", path: specPath });
+
+    await expect(
+      plugin.loadFile!({ namespace: "file", path: specPath, suffix: "?raw" }),
+    ).resolves.toBeUndefined();
+    const loaded = (await plugin.loadFile!({
+      namespace: "file",
+      path: specPath,
+    })) as LoadResult;
+    expect(loaded.loader).toBe("ts");
   });
 
   it("honours include and exclude filter options", async () => {
@@ -302,6 +341,15 @@ describe("apicalOasRollup (vite, rollup)", () => {
 
     await expect(plugin.load(configPath)).resolves.toBeNull();
     await expect(plugin.load("/app/src/main.ts")).resolves.toBeNull();
+  });
+
+  it("serves TypeScript for spec ids, so a host build must transform it", async () => {
+    const plugin = apicalOasRollup();
+
+    const loaded = await plugin.load.call({}, FIXTURE);
+
+    expect(loaded?.code).toMatch(/^export \* from ".*\.ts";$/m);
+    expect(loaded?.code).not.toMatch(/^export default "/);
   });
 
   it("runs before the default pipeline", () => {
