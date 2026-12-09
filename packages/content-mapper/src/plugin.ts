@@ -2,6 +2,7 @@ import path from "node:path";
 
 import {
   buildVirtualModuleWithDeps,
+  withStdoutSuppressed,
   type EnsureGeneratedOptions,
 } from "./generator.js";
 import type {
@@ -32,6 +33,8 @@ export type {
 };
 
 export interface PluginOptions extends SpecFilter, GeneratorOptions {
+  /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
+  baseDir?: string;
   /** Overrides the default `<specDir>/.apical` cache root. */
   cacheDir?: string;
 }
@@ -40,6 +43,7 @@ function toEnsureGeneratedOptions(
   options: PluginOptions,
 ): EnsureGeneratedOptions {
   return {
+    ...(options.baseDir !== undefined ? { baseDir: options.baseDir } : {}),
     ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
     ...(options.extraProps !== undefined
       ? { extraProps: options.extraProps }
@@ -134,11 +138,9 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
         if (!isSpecId(args.path)) {
           return;
         }
-        const resolved = resolveSpecPath(
-          args.path,
-          args.importer,
-          args.resolveDir,
-        );
+        const resolved = args.resolveDir
+          ? resolveSpecPath(args.path, undefined, args.resolveDir)
+          : resolveSpecPath(args.path, args.importer);
         if (
           !matchesSpecFilter(resolved, options) ||
           !(await isOpenApiFile(resolved))
@@ -152,9 +154,11 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
       });
 
       build.onLoad({ filter: /.*/, namespace: NAMESPACE }, async (args) => {
-        const { code, watchFiles } = await buildVirtualModuleWithDeps(
-          args.path,
-          toEnsureGeneratedOptions(options),
+        const { code, watchFiles } = await withStdoutSuppressed(() =>
+          buildVirtualModuleWithDeps(
+            args.path,
+            toEnsureGeneratedOptions(options),
+          ),
         );
         return {
           contents: code,
@@ -185,9 +189,8 @@ export function apicalOasRollup(options: PluginOptions = {}): RollupPluginLike {
       ) {
         return null;
       }
-      const { code, watchFiles } = await buildVirtualModuleWithDeps(
-        id,
-        toEnsureGeneratedOptions(options),
+      const { code, watchFiles } = await withStdoutSuppressed(() =>
+        buildVirtualModuleWithDeps(id, toEnsureGeneratedOptions(options)),
       );
       const addWatchFile = getWatchFileHook(this);
       if (addWatchFile) {

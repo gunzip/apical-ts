@@ -1,11 +1,17 @@
 import { fileURLToPath } from "node:url";
 
-import {
-  buildVirtualModule,
-  withStdoutSuppressed,
-  type EnsureGeneratedOptions,
-} from "./generator.js";
+import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
+import type { GeneratorOptions } from "./options.js";
 import { isOpenApiFile, isSpecId } from "./spec.js";
+
+export interface HookOptions extends GeneratorOptions {
+  /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
+  baseDir?: string;
+  /** Overrides the default `<specDir>/.apical` cache root. */
+  cacheDir?: string;
+  /** Minimum age (ms) before older cache revisions for the same spec/options are pruned. */
+  pruneGraceMs?: number;
+}
 
 interface ResolveContext {
   parentURL?: string;
@@ -30,10 +36,10 @@ interface LoadedModule {
 
 type NextLoad = (url: string, context: unknown) => Promise<LoadedModule>;
 
-let hookOptions: EnsureGeneratedOptions | undefined;
+let hookOptions: HookOptions | undefined;
 
 /** Configures generator options when registering the hook programmatically. */
-export function initialize(data?: EnsureGeneratedOptions): void {
+export function initialize(data?: HookOptions): void {
   hookOptions = data;
 }
 

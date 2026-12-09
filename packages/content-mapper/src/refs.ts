@@ -27,7 +27,27 @@ export interface SpecInputs {
 
 const REMOTE_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_PATTERN = /^[a-zA-Z]:[\\/]/;
-const BLOCK_SCALAR_END_PATTERN = /(?:^|[\s:])[|>][+-]?\d*[+-]?\s*$/;
+const SEQ_MAPPING_BLOCK_SCALAR =
+  /^(\s*(?:-\s+)+)(?:[^:\s#][^:]*|"[^"]*"|'[^']*'):\s*[|>][+-]?\d*[+-]?\s*$/;
+const SEQ_ITEM_BLOCK_SCALAR = /^(\s*)-\s+[|>][+-]?\d*[+-]?\s*$/;
+const MAPPING_BLOCK_SCALAR =
+  /^(\s*)(?:(?!-\s)[^:\s#][^:]*|"[^"]*"|'[^']*'):\s*[|>][+-]?\d*[+-]?\s*$/;
+
+function blockScalarParentIndent(strippedLine: string): number | undefined {
+  const seqMapping = SEQ_MAPPING_BLOCK_SCALAR.exec(strippedLine);
+  if (seqMapping) {
+    return seqMapping[1]!.length;
+  }
+  const seqItem = SEQ_ITEM_BLOCK_SCALAR.exec(strippedLine);
+  if (seqItem) {
+    return seqItem[1]!.length;
+  }
+  const mapping = MAPPING_BLOCK_SCALAR.exec(strippedLine);
+  if (mapping) {
+    return mapping[1]!.length;
+  }
+  return undefined;
+}
 
 function lineIndent(line: string): number {
   let count = 0;
@@ -207,8 +227,9 @@ function extractRawYamlRefs(content: string): string[] {
     }
 
     const stripped = stripYamlComment(line);
-    if (BLOCK_SCALAR_END_PATTERN.test(stripped)) {
-      blockScalarIndent = lineIndent(line);
+    const parentIndent = blockScalarParentIndent(stripped);
+    if (parentIndent !== undefined) {
+      blockScalarIndent = parentIndent;
     }
 
     for (const valueStart of findRefValueStarts(stripped)) {

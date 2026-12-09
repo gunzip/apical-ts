@@ -5,10 +5,19 @@ import {
   withStdoutSuppressed,
   type EnsureGeneratedOptions,
 } from "./generator.js";
-import { normalizeGeneratorOptions, type GeneratorOptions } from "./options.js";
+import {
+  normalizeGeneratorOptions,
+  OptionValidationError,
+  type ExtraPropsMode,
+  type GeneratorOptions,
+  type StringFormatOverride,
+} from "./options.js";
 
 /** Diagnostic code reported when apical-ts cannot generate a client. */
 export const GENERATION_FAILED_CODE = 5200;
+
+/** Diagnostic code reported when `tsconfig.json` `contentMappers[].options` is invalid. */
+export const INVALID_OPTION_CODE = 5201;
 
 /** Source used by the generated diagnostic, unrelated to any real extension. */
 const DIAGNOSTIC_SOURCE = "apical";
@@ -24,6 +33,12 @@ export interface Diagnostic {
   length: number;
   messageText: string;
   start: number;
+}
+
+export interface OptionDiagnostic {
+  code: number;
+  messageText: string;
+  path: Array<string | number>;
 }
 
 export interface TransformResult {
@@ -111,7 +126,7 @@ function stringParam(
 
 function resolveProjectBaseDir(
   params: Record<string, unknown> | undefined,
-): string {
+): string | undefined {
   const configFile =
     typeof params?.["configFileName"] === "string"
       ? params["configFileName"]
@@ -125,59 +140,105 @@ function resolveProjectBaseDir(
   if (typeof currentDir === "string" && currentDir) {
     return currentDir;
   }
-  return process.cwd();
+  return undefined;
 }
 
-function parseProjectOptions(
-  params: Record<string, unknown> | undefined,
-): EnsureGeneratedOptions | undefined {
+function toOptionDiagnostic(
+  error: unknown,
+  fallbackPath: Array<string | number>,
+): OptionDiagnostic {
+  return {
+    code: INVALID_OPTION_CODE,
+    messageText: error instanceof Error ? error.message : String(error),
+    path: error instanceof OptionValidationError ? error.path : fallbackPath,
+  };
+}
+
+function parseProjectOptions(params: Record<string, unknown> | undefined): {
+  diagnostics: OptionDiagnostic[];
+  options?: EnsureGeneratedOptions;
+} {
+  const baseDir = resolveProjectBaseDir(params);
   const rawOptions = params?.["options"];
   if (rawOptions === undefined) {
-    return undefined;
+    return {
+      diagnostics: [],
+      ...(baseDir !== undefined ? { options: { baseDir } } : {}),
+    };
   }
   if (!isObject(rawOptions) || Array.isArray(rawOptions)) {
-    throw new Error("Invalid content mapper options: expected an object");
+    return {
+      diagnostics: [
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: "Invalid content mapper options: expected an object",
+          path: [],
+        },
+      ],
+      ...(baseDir !== undefined ? { options: { baseDir } } : {}),
+    };
   }
 
-  const baseDir = resolveProjectBaseDir(params);
+  const effectiveBaseDir = baseDir ?? process.cwd();
+  const diagnostics: OptionDiagnostic[] = [];
+
   const rawCacheDir = rawOptions["cacheDir"];
   let cacheDir: string | undefined;
   if (rawCacheDir !== undefined) {
     if (typeof rawCacheDir !== "string" || !rawCacheDir.trim()) {
-      throw new Error(
-        "Invalid content mapper option: cacheDir must be a non-empty string",
-      );
+      diagnostics.push({
+        code: INVALID_OPTION_CODE,
+        messageText:
+          "Invalid content mapper option: cacheDir must be a non-empty string",
+        path: ["cacheDir"],
+      });
+    } else {
+      cacheDir = path.resolve(effectiveBaseDir, rawCacheDir.trim());
     }
-    cacheDir = path.resolve(baseDir, rawCacheDir.trim());
   }
 
-  const normalized = normalizeGeneratorOptions(
-    {
-      extraProps: rawOptions["extraProps"] as GeneratorOptions["extraProps"],
-      formatOverrides: rawOptions[
-        "formatOverrides"
-      ] as GeneratorOptions["formatOverrides"],
-    },
-    baseDir,
-  );
-
-  if (
-    cacheDir === undefined &&
-    normalized.extraProps === undefined &&
-    normalized.formatOverrides.length === 0
-  ) {
-    return undefined;
+  let extraProps: ExtraPropsMode | undefined;
+  if (rawOptions["extraProps"] !== undefined) {
+    try {
+      extraProps = normalizeGeneratorOptions(
+        {
+          extraProps: rawOptions[
+            "extraProps"
+          ] as GeneratorOptions["extraProps"],
+        },
+        effectiveBaseDir,
+      ).extraProps;
+    } catch (error) {
+      diagnostics.push(toOptionDiagnostic(error, ["extraProps"]));
+    }
   }
+
+  let formatOverrides: StringFormatOverride[] = [];
+  if (rawOptions["formatOverrides"] !== undefined) {
+    try {
+      formatOverrides = normalizeGeneratorOptions(
+        {
+          formatOverrides: rawOptions[
+            "formatOverrides"
+          ] as GeneratorOptions["formatOverrides"],
+        },
+        effectiveBaseDir,
+      ).formatOverrides;
+    } catch (error) {
+      diagnostics.push(toOptionDiagnostic(error, ["formatOverrides"]));
+    }
+  }
+
+  const parsed: EnsureGeneratedOptions = {
+    ...(baseDir !== undefined ? { baseDir } : {}),
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
+    ...(extraProps !== undefined ? { extraProps } : {}),
+    ...(formatOverrides.length > 0 ? { formatOverrides } : {}),
+  };
 
   return {
-    baseDir,
-    ...(cacheDir !== undefined ? { cacheDir } : {}),
-    ...(normalized.extraProps !== undefined
-      ? { extraProps: normalized.extraProps }
-      : {}),
-    ...(normalized.formatOverrides.length > 0
-      ? { formatOverrides: normalized.formatOverrides }
-      : {}),
+    diagnostics,
+    ...(Object.keys(parsed).length > 0 ? { options: parsed } : {}),
   };
 }
 
@@ -204,7 +265,7 @@ export function createProtocolHandler(
     const fileName = stringParam(params, "fileName");
     const specPath = path.isAbsolute(fileName)
       ? fileName
-      : path.resolve(process.cwd(), fileName);
+      : path.resolve(projectOptions?.baseDir ?? process.cwd(), fileName);
 
     try {
       const text = await withStdoutSuppressed(() =>
@@ -260,12 +321,17 @@ export function createProtocolHandler(
         }
         case "openProject": {
           const projectHandle = stringParam(request.params, "projectHandle");
-          projects.set(projectHandle, parseProjectOptions(request.params));
-          return respond({});
+          const { diagnostics, options: projectOptions } = parseProjectOptions(
+            request.params,
+          );
+          projects.set(projectHandle, projectOptions);
+          return respond(
+            diagnostics.length > 0 ? { optionDiagnostics: diagnostics } : {},
+          );
         }
         case "closeProject": {
           projects.delete(stringParam(request.params, "projectHandle"));
-          return respond({});
+          return respond(null);
         }
         case "transform": {
           return respond(await transform(request.params));

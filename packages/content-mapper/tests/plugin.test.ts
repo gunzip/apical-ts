@@ -3,6 +3,24 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const pluginMocks = vi.hoisted(() => ({
+  onBuild: undefined as (() => void) | undefined,
+}));
+
+vi.mock("../src/generator.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/generator.js")>();
+  return {
+    ...actual,
+    buildVirtualModuleWithDeps: async (
+      specPath: string,
+      options?: Parameters<typeof actual.buildVirtualModuleWithDeps>[1],
+    ) => {
+      pluginMocks.onBuild?.();
+      return actual.buildVirtualModuleWithDeps(specPath, options);
+    },
+  };
+});
+
 import {
   apicalOas,
   apicalOasRollup,
@@ -54,6 +72,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   delete process.env["APICAL_CACHE_DIR"];
+  pluginMocks.onBuild = undefined;
+  vi.restoreAllMocks();
   await rm(cacheDir, { recursive: true, force: true });
 });
 
@@ -267,47 +287,122 @@ describe("apicalOasRollup (vite, rollup)", () => {
     await expect(plugin.load(`${FIXTURE}?url`)).resolves.toBeNull();
   });
 
-  it("forwards extraProps generator options in both plugins", async () => {
-    const esbuildCache = await mkdtemp(path.join(tmpdir(), "cm-esbuild-opt-"));
-    const rollupCache = await mkdtemp(path.join(tmpdir(), "cm-rollup-opt-"));
-    try {
-      const esbuildPlugin = setupEsbuild({
-        cacheDir: esbuildCache,
-        extraProps: "strict",
-      });
-      const esbuildResult = (await esbuildPlugin.load!({
-        namespace: "apical-oas",
-        path: FIXTURE,
-      })) as LoadResult;
-      const esbuildSchemaPath = path.resolve(
-        path.dirname(FIXTURE),
-        /from "([^"]+schemas\/index\.ts)"/.exec(esbuildResult.contents)![1]!,
-      );
-      expect(
-        await readFile(
-          path.join(path.dirname(esbuildSchemaPath), "Thing.ts"),
-          "utf8",
-        ),
-      ).toContain(".strict()");
+  it("resolves against resolveDir when importer is a virtual module", async () => {
+    const plugin = setupEsbuild();
 
-      const rollupPlugin = apicalOasRollup({
-        cacheDir: rollupCache,
-        extraProps: "strict",
-      });
-      const rollupLoaded = await rollupPlugin.load.call({}, FIXTURE);
-      const rollupSchemaPath = path.resolve(
-        path.dirname(FIXTURE),
-        /from "([^"]+schemas\/index\.ts)"/.exec(rollupLoaded!.code)![1]!,
-      );
-      expect(
-        await readFile(
-          path.join(path.dirname(rollupSchemaPath), "Thing.ts"),
-          "utf8",
-        ),
-      ).toContain(".strict()");
+    await expect(
+      plugin.resolve!({
+        importer: "virtual:entry",
+        path: "./fixtures/mini.yaml",
+        resolveDir: import.meta.dirname,
+      }),
+    ).resolves.toEqual({ namespace: "apical-oas", path: FIXTURE });
+  });
+
+  it("suppresses craft stdout while generating in both plugins", async () => {
+    const esbuildCache = await mkdtemp(path.join(tmpdir(), "cm-esbuild-std-"));
+    const rollupCache = await mkdtemp(path.join(tmpdir(), "cm-rollup-std-"));
+    try {
+      const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+      const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+      const originalWrite = process.stdout.write;
+      pluginMocks.onBuild = () => {
+        process.stdout.write("generating...\n");
+      };
+
+      const esbuildPlugin = setupEsbuild({ cacheDir: esbuildCache });
+      await esbuildPlugin.load!({ namespace: "apical-oas", path: FIXTURE });
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledWith("generating...\n");
+      expect(process.stdout.write).toBe(originalWrite);
+
+      stderr.mockClear();
+      const rollupPlugin = apicalOasRollup({ cacheDir: rollupCache });
+      await rollupPlugin.load.call({}, FIXTURE);
+      expect(stdout).not.toHaveBeenCalled();
+      expect(stderr).toHaveBeenCalledWith("generating...\n");
+      expect(process.stdout.write).toBe(originalWrite);
     } finally {
       await rm(esbuildCache, { recursive: true, force: true });
       await rm(rollupCache, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards extraProps and formatOverrides with baseDir in both plugins", async () => {
+    const esbuildCache = await mkdtemp(path.join(tmpdir(), "cm-esbuild-opt-"));
+    const rollupCache = await mkdtemp(path.join(tmpdir(), "cm-rollup-opt-"));
+    const formatSpecDir = await mkdtemp(
+      path.join(tmpdir(), "cm-plugin-format-"),
+    );
+    try {
+      const taxCodePath = path.join(formatSpecDir, "TaxCode.ts");
+      const specPath = path.join(formatSpecDir, "api.yaml");
+      await writeFile(
+        taxCodePath,
+        'import { z } from "zod";\nexport const TaxCode = z.string();\n',
+        "utf8",
+      );
+      await writeFile(
+        specPath,
+        [
+          "openapi: 3.0.4",
+          "info: { title: Options, version: 1.0.0 }",
+          "paths: {}",
+          "components:",
+          "  schemas:",
+          "    Person:",
+          "      type: object",
+          "      required: [taxCode]",
+          "      properties:",
+          "        taxCode:",
+          "          type: string",
+          "          format: tax-code",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const esbuildPlugin = setupEsbuild({
+        baseDir: formatSpecDir,
+        cacheDir: esbuildCache,
+        extraProps: "strict",
+        formatOverrides: { "tax-code": "./TaxCode.ts#TaxCode" },
+      });
+      const esbuildResult = (await esbuildPlugin.load!({
+        namespace: "apical-oas",
+        path: specPath,
+      })) as LoadResult;
+      const esbuildSchemaPath = path.resolve(
+        path.dirname(specPath),
+        /from "([^"]+schemas\/index\.ts)"/.exec(esbuildResult.contents)![1]!,
+      );
+      const esbuildPerson = await readFile(
+        path.join(path.dirname(esbuildSchemaPath), "Person.ts"),
+        "utf8",
+      );
+      expect(esbuildPerson).toContain(".strict()");
+      expect(esbuildPerson).toContain("TaxCode");
+
+      const rollupPlugin = apicalOasRollup({
+        baseDir: formatSpecDir,
+        cacheDir: rollupCache,
+        extraProps: "strict",
+        formatOverrides: { "tax-code": "./TaxCode.ts#TaxCode" },
+      });
+      const rollupLoaded = await rollupPlugin.load.call({}, specPath);
+      const rollupSchemaPath = path.resolve(
+        path.dirname(specPath),
+        /from "([^"]+schemas\/index\.ts)"/.exec(rollupLoaded!.code)![1]!,
+      );
+      const rollupPerson = await readFile(
+        path.join(path.dirname(rollupSchemaPath), "Person.ts"),
+        "utf8",
+      );
+      expect(rollupPerson).toContain(".strict()");
+      expect(rollupPerson).toContain("TaxCode");
+    } finally {
+      await rm(esbuildCache, { recursive: true, force: true });
+      await rm(rollupCache, { recursive: true, force: true });
+      await rm(formatSpecDir, { recursive: true, force: true });
     }
   });
 });

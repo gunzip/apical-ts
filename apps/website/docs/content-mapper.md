@@ -125,8 +125,8 @@ application actually calls.
 
 Pass `extraProps` (`"strip"`, `"loose"`, or `"strict"`) and `formatOverrides` in
 `tsconfig.json` `contentMappers[].options`, and pass the same options to
-`apicalOas()` / `apicalOasRollup()` so type checking and bundling reuse the same
-cache entry:
+`apicalOas()` / `apicalOasRollup()` or `registerHook()` so type checking,
+bundling, and Node execution reuse the same cache entry:
 
 ```json
 {
@@ -147,6 +147,15 @@ cache entry:
 
 ```js
 apicalOasRollup({
+  extraProps: "strict",
+  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
+});
+```
+
+```ts
+import { registerHook } from "@apical-ts/content-mapper";
+
+registerHook({
   extraProps: "strict",
   formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
 });

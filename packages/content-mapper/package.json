@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./hook": {
+      "types": "./dist/hook.d.ts",
+      "default": "./dist/hook.js"
+    },
     "./plugin": {
       "types": "./dist/plugin.d.ts",
       "default": "./dist/plugin.js"
@@ -31,9 +35,6 @@
       "exec": [
         "node",
         "./dist/mapper.js"
-      ],
-      "compilerOptions": [
-        "allowImportingTsExtensions"
       ]
     }
   },

@@ -1,7 +1,10 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { normalizeGeneratorOptions } from "../src/options.js";
+import {
+  normalizeGeneratorOptions,
+  OptionValidationError,
+} from "../src/options.js";
 
 describe("normalizeGeneratorOptions", () => {
   it("returns empty formatOverrides when omitted", () => {
@@ -120,20 +123,53 @@ describe("normalizeGeneratorOptions", () => {
     ]);
   });
 
-  it("rejects invalid or duplicate formatOverrides", () => {
-    expect(() =>
+  it("rejects invalid or duplicate formatOverrides with diagnostic paths", () => {
+    const catchError = (fn: () => unknown): unknown => {
+      try {
+        fn();
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+
+    const extraPropsError = catchError(() =>
+      normalizeGeneratorOptions({ extraProps: "unknown" as "strip" }),
+    );
+    expect(extraPropsError).toBeInstanceOf(OptionValidationError);
+    expect((extraPropsError as OptionValidationError).path).toEqual([
+      "extraProps",
+    ]);
+
+    const exportNameError = catchError(() =>
       normalizeGeneratorOptions({
         formatOverrides: { "tax-code": "./TaxCode.ts#123invalid" },
       }),
-    ).toThrow(/Invalid export name/);
+    );
+    expect(exportNameError).toBeInstanceOf(OptionValidationError);
+    expect((exportNameError as OptionValidationError).message).toMatch(
+      /Invalid export name/,
+    );
+    expect((exportNameError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+      "tax-code",
+    ]);
 
-    expect(() =>
+    const emptyKeyError = catchError(() =>
       normalizeGeneratorOptions({
         formatOverrides: { "": "./TaxCode.ts" },
       }),
-    ).toThrow(/non-empty string/);
+    );
+    expect(emptyKeyError).toBeInstanceOf(OptionValidationError);
+    expect((emptyKeyError as OptionValidationError).message).toMatch(
+      /non-empty string/,
+    );
+    expect((emptyKeyError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+      "",
+    ]);
 
-    expect(() =>
+    const duplicateArrayError = catchError(() =>
       normalizeGeneratorOptions({
         formatOverrides: [
           {
@@ -148,6 +184,44 @@ describe("normalizeGeneratorOptions", () => {
           },
         ],
       }),
-    ).toThrow(/Duplicate formatOverride/);
+    );
+    expect(duplicateArrayError).toBeInstanceOf(OptionValidationError);
+    expect((duplicateArrayError as OptionValidationError).message).toMatch(
+      /Duplicate formatOverride/,
+    );
+    expect((duplicateArrayError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+      1,
+      "format",
+    ]);
+
+    const invalidArrayPathError = catchError(() =>
+      normalizeGeneratorOptions({
+        formatOverrides: [
+          {
+            format: "tax-code",
+            import: { kind: "path", path: "   " },
+            importName: "TaxCode",
+          },
+        ],
+      }),
+    );
+    expect(invalidArrayPathError).toBeInstanceOf(OptionValidationError);
+    expect((invalidArrayPathError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+      0,
+      "import",
+      "path",
+    ]);
+
+    const invalidContainerError = catchError(() =>
+      normalizeGeneratorOptions({
+        formatOverrides: "bad" as unknown as Record<string, string>,
+      }),
+    );
+    expect(invalidContainerError).toBeInstanceOf(OptionValidationError);
+    expect((invalidContainerError as OptionValidationError).path).toEqual([
+      "formatOverrides",
+    ]);
   });
 });

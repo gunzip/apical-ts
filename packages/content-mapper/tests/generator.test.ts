@@ -158,11 +158,17 @@ describe("defaultCacheRoot", () => {
     );
   });
 
-  it("honours APICAL_CACHE_DIR", () => {
+  it("honours APICAL_CACHE_DIR and resolves relative overrides from baseDir", () => {
     vi.stubEnv("APICAL_CACHE_DIR", "/tmp/apical-cache");
 
     expect(defaultCacheRoot("/app/specs/petstore.yaml")).toBe(
       "/tmp/apical-cache",
+    );
+
+    vi.stubEnv("APICAL_CACHE_DIR", "./.cache/apical");
+
+    expect(defaultCacheRoot("/app/specs/petstore.yaml", "/project/root")).toBe(
+      path.resolve("/project/root", "./.cache/apical"),
     );
   });
 });
@@ -258,14 +264,14 @@ describe("ensureGenerated", () => {
     expect(generate).toHaveBeenCalledTimes(2);
   });
 
-  it("clears staging directories left by an interrupted run", async () => {
+  it("clears staging and orphaned directories left by an interrupted run", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
-    const stale = path.join(
-      directory,
-      `${cacheKey("openapi: 3.0.4\n")}.staging-42-1`,
-    );
+    const key = cacheKey("openapi: 3.0.4\n");
+    const stale = path.join(directory, `${key}.staging-42-1`);
+    const staleOrphaned = path.join(directory, `${key}.orphaned-42-1-deadbeef`);
     await mkdir(stale, { recursive: true });
+    await mkdir(staleOrphaned, { recursive: true });
 
     await ensureGenerated(spec, {
       cacheDir: directory,
@@ -273,6 +279,7 @@ describe("ensureGenerated", () => {
     });
 
     await expect(stat(stale)).rejects.toThrow();
+    await expect(stat(staleOrphaned)).rejects.toThrow();
   });
 
   it("preserves active staging directories owned by a live concurrent process", async () => {
@@ -453,7 +460,33 @@ describe("ensureGenerated", () => {
     ).toContain("Thing");
   });
 
-  it("prunes previous cache directories for the same spec while preserving other specs", async () => {
+  it("preserves cause when publishing fails due to a held recovery lock", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const outDir = path.join(directory, cacheKey("openapi: 3.0.4\n"));
+    const lockDir = `${outDir}.recover-lock`;
+    await mkdir(outDir, { recursive: true });
+    await writeFile(path.join(outDir, "partial.txt"), "broken", "utf8");
+    await mkdir(lockDir, { recursive: true });
+
+    let thrown: unknown;
+    try {
+      await ensureGenerated(spec, {
+        cacheDir: directory,
+        generate: fakeGenerate(),
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain(
+      `Failed to publish generated cache at ${outDir}`,
+    );
+    expect((thrown as Error).cause).toBeTruthy();
+  });
+
+  it("prunes previous cache directories for matching spec and options while preserving others", async () => {
     const directory = await tempDir();
     const cacheDir = await tempDir();
     const specA = path.join(directory, "specA.yaml");
@@ -464,22 +497,81 @@ describe("ensureGenerated", () => {
     const firstA = await ensureGenerated(specA, {
       cacheDir,
       generate: fakeGenerate(),
+      pruneGraceMs: 0,
+    });
+    const keptStrictA = await ensureGenerated(specA, {
+      cacheDir,
+      extraProps: "strict",
+      generate: fakeGenerate(),
+      pruneGraceMs: 0,
     });
     const keptB = await ensureGenerated(specB, {
       cacheDir,
       generate: fakeGenerate(),
+      pruneGraceMs: 0,
     });
 
     await writeFile(specA, "openapi: 3.0.4\n# v2\n", "utf8");
     const secondA = await ensureGenerated(specA, {
       cacheDir,
       generate: fakeGenerate(),
+      pruneGraceMs: 0,
     });
 
     expect(secondA).not.toBe(firstA);
     await expect(stat(firstA)).rejects.toThrow();
     await expect(stat(secondA)).resolves.toBeTruthy();
+    await expect(stat(keptStrictA)).resolves.toBeTruthy();
     await expect(stat(keptB)).resolves.toBeTruthy();
+  });
+
+  it("respects pruneGraceMs and never prunes a newer cache when an older run finishes later", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const specA = path.join(directory, "specA.yaml");
+    await writeFile(specA, "openapi: 3.0.4\n# v1\n", "utf8");
+
+    const firstA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    await writeFile(specA, "openapi: 3.0.4\n# v2\n", "utf8");
+    // Default pruneGraceMs keeps recently created cache entries intact.
+    const secondA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+    await expect(stat(firstA)).resolves.toBeTruthy();
+    await expect(stat(secondA)).resolves.toBeTruthy();
+
+    // Simulate a newer cache entry written with a future timestamp.
+    const newerKey = "abcdef0123456789";
+    const newerDir = path.join(cacheDir, newerKey);
+    const firstMarker = JSON.parse(
+      await readFile(path.join(firstA, ".complete"), "utf8"),
+    ) as { options: string; spec: string };
+    await mkdir(newerDir, { recursive: true });
+    await writeFile(
+      path.join(newerDir, ".complete"),
+      JSON.stringify({
+        createdAt: Date.now() + 60_000,
+        options: firstMarker.options,
+        spec: firstMarker.spec,
+      }),
+      "utf8",
+    );
+
+    await writeFile(specA, "openapi: 3.0.4\n# v3\n", "utf8");
+    const thirdA = await ensureGenerated(specA, {
+      cacheDir,
+      generate: fakeGenerate(),
+      pruneGraceMs: 0,
+    });
+
+    expect(thirdA).not.toBe(secondA);
+    await expect(stat(secondA)).rejects.toThrow();
+    await expect(stat(newerDir)).resolves.toBeTruthy();
   });
 
   it("forwards extraProps and formatOverrides to the apical-ts pipeline", async () => {

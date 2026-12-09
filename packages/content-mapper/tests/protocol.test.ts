@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   GENERATION_FAILED_CODE,
+  INVALID_OPTION_CODE,
   createProtocolHandler,
 } from "../src/protocol.js";
 
@@ -148,7 +149,7 @@ describe("createProtocolHandler", () => {
   it("closes a project so later transforms are rejected", async () => {
     const handler = createProtocolHandler({ buildModule: async () => FACADE });
     await open(handler);
-    await handler.handleMessage(
+    const closed = await handler.handleMessage(
       encode({
         jsonrpc: "2.0",
         id: 3,
@@ -156,6 +157,8 @@ describe("createProtocolHandler", () => {
         params: { projectHandle: "p1" },
       }),
     );
+
+    expect(closed?.result).toBeNull();
 
     const response = await handler.handleMessage(
       encode({
@@ -167,6 +170,39 @@ describe("createProtocolHandler", () => {
     );
 
     expect(response?.error?.code).toBe(-32603);
+  });
+
+  it("forwards baseDir from configFileName even when options are omitted", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+
+    const opened = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(opened?.result).toEqual({});
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "./specs/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenCalledWith(
+      path.resolve("/repo", "./specs/petstore.yaml"),
+      { baseDir: "/repo" },
+    );
   });
 
   it("parses tsconfig contentMappers options on openProject and forwards them on transform", async () => {
@@ -220,8 +256,9 @@ describe("createProtocolHandler", () => {
     });
   });
 
-  it("rejects invalid tsconfig contentMappers options on openProject", async () => {
-    const handler = createProtocolHandler({ buildModule: async () => FACADE });
+  it("reports invalid tsconfig contentMappers options as optionDiagnostics", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
 
     const response = await handler.handleMessage(
       encode({
@@ -229,13 +266,70 @@ describe("createProtocolHandler", () => {
         id: 1,
         method: "openProject",
         params: {
-          options: { extraProps: "invalid" },
+          configFileName: "/repo/tsconfig.json",
+          options: {
+            cacheDir: "  ",
+            extraProps: "invalid",
+            formatOverrides: { "tax-code": "./TaxCode.ts#123bad" },
+          },
           projectHandle: "p1",
         },
       }),
     );
 
-    expect(response?.error?.code).toBe(-32603);
-    expect(response?.error?.message).toContain("Invalid extraProps");
+    expect(response?.error).toBeUndefined();
+    expect(response?.result).toEqual({
+      optionDiagnostics: [
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("cacheDir"),
+          path: ["cacheDir"],
+        },
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("Invalid extraProps"),
+          path: ["extraProps"],
+        },
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("Invalid export name"),
+          path: ["formatOverrides", "tax-code"],
+        },
+      ],
+    });
+
+    // Project stays open with baseDir preserved so transforms can proceed.
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/repo/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+    expect(buildModule).toHaveBeenCalledWith("/repo/petstore.yaml", {
+      baseDir: "/repo",
+    });
+
+    const nonObjectResponse = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "openProject",
+        params: {
+          options: ["not-an-object"],
+          projectHandle: "p2",
+        },
+      }),
+    );
+    expect(nonObjectResponse?.result).toEqual({
+      optionDiagnostics: [
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("expected an object"),
+          path: [],
+        },
+      ],
+    });
   });
 });

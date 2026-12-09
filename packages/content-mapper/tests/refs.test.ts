@@ -117,6 +117,32 @@ describe("extractExternalRefs", () => {
       "/app/real.yaml",
     ]);
   });
+
+  it("handles sequence-item block scalars and plain scalars ending in > or |", () => {
+    const yaml = [
+      "openapi: 3.0.4",
+      "paths:",
+      "  /items:",
+      "    get:",
+      "      summary: Return items where price >",
+      "      parameters:",
+      "        - description: |",
+      "            $ref: ./fake-in-seq-mapping.yaml",
+      "          $ref: ./real-in-seq-mapping.yaml",
+      "        - |",
+      "          $ref: ./fake-in-seq-scalar.yaml",
+      "        - $ref: ./real-after-seq-scalar.yaml",
+      "      responses:",
+      '        "200":',
+      "          $ref: ./response.yaml",
+    ].join("\n");
+
+    expect(extractExternalRefs(yaml, "/app/openapi.yaml")).toEqual([
+      "/app/real-in-seq-mapping.yaml",
+      "/app/real-after-seq-scalar.yaml",
+      "/app/response.yaml",
+    ]);
+  });
 });
 
 describe("collectSpecInputs", () => {

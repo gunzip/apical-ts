@@ -32,8 +32,8 @@ YAML and the types follow.
   runtime.
 - `zod` v4 and `@standard-schema/spec`: the generated files import them, so they
   stay peer dependencies of your project.
-- `@apical-ts/craft` is a regular dependency of this package; the mapper shells
-  out to its generator.
+- `@apical-ts/craft` is a regular dependency of this package; the mapper invokes
+  its generator in-process.
 
 ## Setup
 
@@ -67,9 +67,8 @@ Then type check with the flag that lets TypeScript start the mapper process:
 tsc --noEmit --runExternalCode
 ```
 
-`allowImportingTsExtensions` is not your choice to make: the generated code
-imports its own files with explicit `.ts` extensions, and the mapper manifest
-asks for that setting on your behalf.
+`allowImportingTsExtensions` is required in your `tsconfig.json` because the
+generated code imports its own files with explicit `.ts` extensions.
 
 ## Configuring baseURL, auth and fetch
 
@@ -93,7 +92,8 @@ const res = await getPetById(
 
 Pass `@apical-ts/craft` options through `tsconfig.json`
 `contentMappers[].options` and match them in your bundler plugin (`apicalOas()`
-/ `apicalOasRollup()`) so type checking and bundling share the same cache hash:
+/ `apicalOasRollup()`) or Node loader (`registerHook()`) so type checking,
+bundling, and runtime execution share the same cache hash:
 
 ```json
 {
@@ -116,10 +116,28 @@ Pass `@apical-ts/craft` options through `tsconfig.json`
   object schemas.
 - `formatOverrides`: maps OpenAPI string `format` names to custom Zod schema
   imports (`<module-or-path>[#<export>]`), or accepts `StringFormatOverride[]`.
-  Relative paths resolve from the `tsconfig.json` directory (or `process.cwd()`
-  for bundler plugins).
+  Relative paths resolve from the `tsconfig.json` directory (or `baseDir` /
+  `process.cwd()` for bundler plugins and Node hooks).
 - `cacheDir`: overrides the cache root per project (equivalent to
   `APICAL_CACHE_DIR`).
+
+For Node runs with generator options, register the loader programmatically
+before importing the spec:
+
+```ts
+import { register } from "node:module";
+import { registerHook } from "@apical-ts/content-mapper";
+
+registerHook({
+  extraProps: "strict",
+  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
+});
+
+// Or with node:module directly via the exported ./hook subpath:
+register("@apical-ts/content-mapper/hook", import.meta.url, {
+  data: { baseDir: process.cwd(), extraProps: "strict" },
+});
+```
 
 ## How it works
 
@@ -150,9 +168,11 @@ is published, leaving caches for other specs intact.
 The cache lives next to the spec rather than in `node_modules` because Node
 refuses to strip types for files under `node_modules`. Add `.apical` to your
 `.gitignore`; `APICAL_CACHE_DIR` moves it somewhere else if the spec directory
-is read only (keep it under a directory whose ancestor chain contains
-`node_modules`, such as `./.cache/apical`, because generated files import `zod`
-and `@standard-schema/spec`).
+is read only (relative paths resolve from the `tsconfig.json` directory under
+`tsc`, or `baseDir` / `process.cwd()` in bundlers and Node; keep it under a
+directory whose ancestor chain contains `node_modules`, such as
+`./.cache/apical`, because generated files import `zod` and
+`@standard-schema/spec`).
 
 Every line of the virtual module is a plain re-export on purpose. A pre-bound
 object (`export default configureOperations(operations, globalConfig)`) reads

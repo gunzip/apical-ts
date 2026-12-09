@@ -28,6 +28,20 @@ export interface NormalizedGeneratorOptions {
   formatOverrides: StringFormatOverride[];
 }
 
+/**
+ * Validation error thrown when generator options are malformed, carrying the
+ * JSON path of the offending option for `optionDiagnostics`.
+ */
+export class OptionValidationError extends Error {
+  readonly path: Array<string | number>;
+
+  constructor(message: string, optionPath: Array<string | number>) {
+    super(message);
+    this.name = "OptionValidationError";
+    this.path = optionPath;
+  }
+}
+
 const VALID_EXTRA_PROPS = new Set<ExtraPropsMode>(["strip", "loose", "strict"]);
 const VALID_IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 
@@ -81,15 +95,20 @@ function parseOverrideMapping(
   mapping: string,
   baseDir: string,
 ): StringFormatOverride {
+  const optionPath: Array<string | number> = ["formatOverrides", rawFormat];
   const format = rawFormat.trim();
   if (!format) {
-    throw new Error("Format override key must be a non-empty string.");
+    throw new OptionValidationError(
+      "Format override key must be a non-empty string.",
+      optionPath,
+    );
   }
 
   const trimmedMapping = mapping.trim();
   if (!trimmedMapping) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid formatOverride for "${format}": target must be a non-empty string.`,
+      optionPath,
     );
   }
 
@@ -100,13 +119,15 @@ function parseOverrideMapping(
     : undefined;
 
   if (hasExport && !explicitExport) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid formatOverride "${mapping}" for "${format}": missing export name after "#".`,
+      optionPath,
     );
   }
   if (explicitExport && !VALID_IDENTIFIER.test(explicitExport)) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid export name "${explicitExport}" in formatOverride for "${format}".`,
+      optionPath,
     );
   }
 
@@ -114,12 +135,21 @@ function parseOverrideMapping(
     hasExport ? trimmedMapping.slice(0, exportSeparator) : trimmedMapping
   ).trim();
   if (!rawSource) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid formatOverride "${mapping}" for "${format}": import source cannot be empty.`,
+      optionPath,
     );
   }
 
-  const importName = explicitExport ?? inferImportName(trimmedMapping);
+  let importName: string;
+  try {
+    importName = explicitExport ?? inferImportName(trimmedMapping);
+  } catch (error) {
+    throw new OptionValidationError(
+      error instanceof Error ? error.message : String(error),
+      optionPath,
+    );
+  }
   const source: StringFormatOverrideImport = isFilePathSource(rawSource)
     ? { kind: "path", path: path.resolve(baseDir, rawSource) }
     : { kind: "module", specifier: rawSource };
@@ -130,30 +160,38 @@ function parseOverrideMapping(
 function normalizeOverrideEntry(
   entry: unknown,
   baseDir: string,
+  index: number,
 ): StringFormatOverride {
+  const entryPath: Array<string | number> = ["formatOverrides", index];
   if (!isRecord(entry)) {
-    throw new Error("Invalid formatOverrides entry: expected an object.");
+    throw new OptionValidationError(
+      "Invalid formatOverrides entry: expected an object.",
+      entryPath,
+    );
   }
 
   const rawFormat = entry["format"];
   if (typeof rawFormat !== "string" || !rawFormat.trim()) {
-    throw new Error(
+    throw new OptionValidationError(
       "Invalid formatOverrides entry: format must be a non-empty string.",
+      [...entryPath, "format"],
     );
   }
   const format = rawFormat.trim();
 
   const importName = entry["importName"];
   if (typeof importName !== "string" || !VALID_IDENTIFIER.test(importName)) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid importName "${String(importName)}" in formatOverrides for "${format}".`,
+      [...entryPath, "importName"],
     );
   }
 
   const importSpec = entry["import"];
   if (!isRecord(importSpec)) {
-    throw new Error(
+    throw new OptionValidationError(
       `Invalid import descriptor in formatOverrides for "${format}".`,
+      [...entryPath, "import"],
     );
   }
 
@@ -161,8 +199,9 @@ function normalizeOverrideEntry(
   if (kind === "module") {
     const specifier = importSpec["specifier"];
     if (typeof specifier !== "string" || !specifier.trim()) {
-      throw new Error(
+      throw new OptionValidationError(
         `Invalid module specifier in formatOverrides for "${format}".`,
+        [...entryPath, "import", "specifier"],
       );
     }
     return {
@@ -175,8 +214,9 @@ function normalizeOverrideEntry(
   if (kind === "path") {
     const targetPath = importSpec["path"];
     if (typeof targetPath !== "string" || !targetPath.trim()) {
-      throw new Error(
+      throw new OptionValidationError(
         `Invalid import path in formatOverrides for "${format}".`,
+        [...entryPath, "import", "path"],
       );
     }
     return {
@@ -186,8 +226,9 @@ function normalizeOverrideEntry(
     };
   }
 
-  throw new Error(
+  throw new OptionValidationError(
     `Invalid import kind "${String(kind)}" in formatOverrides for "${format}".`,
+    [...entryPath, "import", "kind"],
   );
 }
 
@@ -205,8 +246,9 @@ export function normalizeGeneratorOptions(
       typeof options.extraProps !== "string" ||
       !VALID_EXTRA_PROPS.has(options.extraProps)
     ) {
-      throw new Error(
+      throw new OptionValidationError(
         `Invalid extraProps "${String(options.extraProps)}": expected "strip", "loose", or "strict".`,
+        ["extraProps"],
       );
     }
     extraProps = options.extraProps;
@@ -218,11 +260,12 @@ export function normalizeGeneratorOptions(
 
   if (rawOverrides !== undefined) {
     if (Array.isArray(rawOverrides)) {
-      for (const entry of rawOverrides) {
-        const normalized = normalizeOverrideEntry(entry, baseDir);
+      for (let i = 0; i < rawOverrides.length; i += 1) {
+        const normalized = normalizeOverrideEntry(rawOverrides[i], baseDir, i);
         if (seenFormats.has(normalized.format)) {
-          throw new Error(
+          throw new OptionValidationError(
             `Duplicate formatOverride for "${normalized.format}".`,
+            ["formatOverrides", i, "format"],
           );
         }
         seenFormats.add(normalized.format);
@@ -231,22 +274,25 @@ export function normalizeGeneratorOptions(
     } else if (isRecord(rawOverrides)) {
       for (const [format, target] of Object.entries(rawOverrides)) {
         if (typeof target !== "string") {
-          throw new Error(
+          throw new OptionValidationError(
             `Invalid formatOverride for "${format}": expected a string.`,
+            ["formatOverrides", format],
           );
         }
         const normalized = parseOverrideMapping(format, target, baseDir);
         if (seenFormats.has(normalized.format)) {
-          throw new Error(
+          throw new OptionValidationError(
             `Duplicate formatOverride for "${normalized.format}".`,
+            ["formatOverrides", format],
           );
         }
         seenFormats.add(normalized.format);
         overrides.push(normalized);
       }
     } else {
-      throw new Error(
+      throw new OptionValidationError(
         "Invalid formatOverrides: expected an object map or an array.",
+        ["formatOverrides"],
       );
     }
   }

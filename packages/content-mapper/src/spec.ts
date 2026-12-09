@@ -89,6 +89,214 @@ export function stripYamlComment(line: string): string {
   return line;
 }
 
+function stripLeadingDocumentPreamble(content: string): string {
+  const withoutBom = content.replace(/^\uFEFF/, "");
+  const lines = withoutBom.split(/\r?\n/);
+  let index = 0;
+  let seenDocStart = false;
+
+  while (index < lines.length) {
+    const trimmed = lines[index]!.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) {
+      index += 1;
+      continue;
+    }
+    if (!seenDocStart && (trimmed === "---" || /^---\s+#/.test(trimmed))) {
+      seenDocStart = true;
+      index += 1;
+      continue;
+    }
+    if (!seenDocStart && /^---\s+/.test(trimmed)) {
+      const restOfFirstLine = trimmed.replace(/^---\s+/, "");
+      return [restOfFirstLine, ...lines.slice(index + 1)].join("\n");
+    }
+    break;
+  }
+
+  return lines.slice(index).join("\n").trimStart();
+}
+
+function skipFlowSpaceAndComments(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(text[i - 1]!))) {
+      while (i < text.length && text[i] !== "\n") {
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readFlowQuotedScalar(
+  text: string,
+  start: number,
+): { end: number; value: string } | undefined {
+  const quote = text[start];
+  let value = "";
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < text.length) {
+        value += text[i + 1]!;
+        i += 1;
+      } else if (ch === '"') {
+        return { end: i, value };
+      } else {
+        value += ch;
+      }
+    } else if (ch === "'") {
+      if (text[i + 1] === "'") {
+        value += "'";
+        i += 1;
+      } else {
+        return { end: i, value };
+      }
+    } else {
+      value += ch;
+    }
+  }
+  return undefined;
+}
+
+function hasTopLevelOpenApiFlowKey(text: string): boolean {
+  let braceDepth = 1;
+  let bracketDepth = 0;
+  let expectingKey = true;
+  let i = 1;
+
+  while (i < text.length && braceDepth > 0) {
+    i = skipFlowSpaceAndComments(text, i);
+    if (i >= text.length) {
+      break;
+    }
+    const ch = text[i]!;
+
+    if (braceDepth > 1 || bracketDepth > 0) {
+      if (ch === '"' || ch === "'") {
+        const quoted = readFlowQuotedScalar(text, i);
+        if (!quoted) {
+          return false;
+        }
+        i = quoted.end + 1;
+        continue;
+      }
+      if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        braceDepth -= 1;
+      } else if (ch === "[") {
+        bracketDepth += 1;
+      } else if (ch === "]") {
+        bracketDepth -= 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      break;
+    }
+    if (ch === ",") {
+      expectingKey = true;
+      i += 1;
+      continue;
+    }
+    if (!expectingKey) {
+      if (ch === '"' || ch === "'") {
+        const quoted = readFlowQuotedScalar(text, i);
+        if (!quoted) {
+          return false;
+        }
+        i = quoted.end + 1;
+      } else if (ch === "{") {
+        braceDepth += 1;
+        i += 1;
+      } else if (ch === "[") {
+        bracketDepth += 1;
+        i += 1;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    let key: string;
+    if (ch === '"' || ch === "'") {
+      const quoted = readFlowQuotedScalar(text, i);
+      if (!quoted) {
+        return false;
+      }
+      key = quoted.value;
+      i = quoted.end + 1;
+    } else if (ch === "{" || ch === "[" || ch === "]") {
+      expectingKey = false;
+      continue;
+    } else {
+      const keyStart = i;
+      while (i < text.length && !/[:,\s{}[\]]/.test(text[i]!)) {
+        i += 1;
+      }
+      key = text.slice(keyStart, i);
+    }
+
+    i = skipFlowSpaceAndComments(text, i);
+    if (text[i] !== ":") {
+      expectingKey = false;
+      continue;
+    }
+    i = skipFlowSpaceAndComments(text, i + 1);
+    if (i >= text.length) {
+      break;
+    }
+
+    const valCh = text[i]!;
+    if (
+      valCh === "{" ||
+      valCh === "[" ||
+      valCh === "}" ||
+      valCh === "," ||
+      valCh === "]"
+    ) {
+      expectingKey = false;
+      continue;
+    }
+
+    let val: string;
+    if (valCh === '"' || valCh === "'") {
+      const quoted = readFlowQuotedScalar(text, i);
+      if (!quoted) {
+        return false;
+      }
+      val = quoted.value;
+      i = quoted.end + 1;
+    } else {
+      const valStart = i;
+      while (i < text.length && !/[,}\]\s]/.test(text[i]!)) {
+        i += 1;
+      }
+      val = text.slice(valStart, i);
+    }
+
+    if (
+      (key === "openapi" || key === "swagger") &&
+      RAW_VERSION_PATTERN.test(val)
+    ) {
+      return true;
+    }
+    expectingKey = false;
+  }
+
+  return false;
+}
+
 /**
  * Cheap check for whether a YAML (or JSON-in-YAML) document declares a
  * top-level `openapi` or `swagger` version field.
@@ -98,21 +306,21 @@ export function stripYamlComment(line: string): string {
  */
 export function isOpenApiDocument(content: string): boolean {
   const withoutBom = content.replace(/^\uFEFF/, "");
-  const trimmedStart = withoutBom.trimStart();
-  if (!trimmedStart) {
+  const preambleStripped = stripLeadingDocumentPreamble(withoutBom);
+  if (!preambleStripped) {
     return false;
   }
 
-  if (trimmedStart.startsWith("{")) {
+  if (preambleStripped.startsWith("{")) {
     try {
-      const parsed: unknown = JSON.parse(trimmedStart);
+      const parsed: unknown = JSON.parse(preambleStripped);
       if (typeof parsed === "object" && parsed !== null) {
         const version =
           Reflect.get(parsed, "openapi") ?? Reflect.get(parsed, "swagger");
         return typeof version === "string" && RAW_VERSION_PATTERN.test(version);
       }
     } catch {
-      return false;
+      return hasTopLevelOpenApiFlowKey(preambleStripped);
     }
     return false;
   }

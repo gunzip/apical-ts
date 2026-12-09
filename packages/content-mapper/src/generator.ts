@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, type Hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   access,
@@ -39,8 +39,10 @@ const CACHE_DIR_ENV = "APICAL_CACHE_DIR";
  */
 const STALE_STAGING_MAX_AGE_MS = 10 * 60 * 1000;
 
-const STAGING_DIR_PATTERN = /\.staging-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
+const STAGING_DIR_PATTERN =
+  /\.(?:staging|orphaned)-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
 const CACHE_ENTRY_PATTERN = /^[a-f0-9]{16}$/;
+const DEFAULT_PRUNE_GRACE_MS = 60_000;
 const RECOVER_WAIT_MS = 20;
 const RECOVER_MAX_WAIT_ATTEMPTS = 50;
 
@@ -77,6 +79,8 @@ export interface EnsureGeneratedOptions extends GeneratorOptions {
   generate?: GenerateFn;
   /** Seam for tests; checks whether a PID is still running. */
   isProcessAlive?: (pid: number) => boolean;
+  /** Minimum age (ms) before older cache revisions for the same spec/options are pruned. */
+  pruneGraceMs?: number;
 }
 
 const require = createRequire(import.meta.url);
@@ -173,6 +177,38 @@ async function exists(target: string): Promise<boolean> {
   }
 }
 
+function updateHashWithGeneratorOptions(
+  hash: Hash,
+  generatorOptions?: NormalizedGeneratorOptions,
+): void {
+  if (generatorOptions?.extraProps && generatorOptions.extraProps !== "strip") {
+    hash.update(`\0extraProps:${generatorOptions.extraProps}`);
+  }
+
+  for (const override of generatorOptions?.formatOverrides ?? []) {
+    hash.update(`\0format:${override.format}\0${override.importName}\0`);
+    if (override.import.kind === "path") {
+      hash.update(`path:${override.import.path}`);
+    } else {
+      hash.update(`module:${override.import.specifier}`);
+    }
+  }
+}
+
+/**
+ * Stable fingerprint of normalized generator options (`extraProps` and
+ * `formatOverrides`), used to scope cache pruning to matching option sets.
+ */
+export function optionsFingerprint(
+  generatorOptions?: NormalizedGeneratorOptions,
+): string {
+  const hash = createHash("sha256").update(
+    `apical-content-mapper-options:${CACHE_FORMAT}`,
+  );
+  updateHashWithGeneratorOptions(hash, generatorOptions);
+  return hash.digest("hex").slice(0, 16);
+}
+
 /**
  * Cache key for one revision of a spec, its transitively referenced local
  * `$ref` files, and normalized generator options. Includes the apical-ts
@@ -205,26 +241,18 @@ export function cacheKey(
     }
   }
 
-  if (generatorOptions?.extraProps && generatorOptions.extraProps !== "strip") {
-    hash.update(`\0extraProps:${generatorOptions.extraProps}`);
-  }
-
-  for (const override of generatorOptions?.formatOverrides ?? []) {
-    hash.update(`\0format:${override.format}\0${override.importName}\0`);
-    if (override.import.kind === "path") {
-      hash.update(`path:${override.import.path}`);
-    } else {
-      hash.update(`module:${override.import.specifier}`);
-    }
-  }
+  updateHashWithGeneratorOptions(hash, generatorOptions);
 
   return hash.digest("hex").slice(0, 16);
 }
 
-export function defaultCacheRoot(specPath: string): string {
+export function defaultCacheRoot(
+  specPath: string,
+  baseDir: string = process.cwd(),
+): string {
   const override = process.env[CACHE_DIR_ENV];
   return override
-    ? path.resolve(override)
+    ? path.resolve(baseDir, override)
     : path.join(path.dirname(specPath), ".apical");
 }
 
@@ -277,10 +305,11 @@ async function removeStaleStaging(
   cacheName: string,
   checkAlive: (pid: number) => boolean,
 ): Promise<void> {
-  const prefix = `${cacheName}.staging-`;
+  const stagingPrefix = `${cacheName}.staging-`;
+  const orphanedPrefix = `${cacheName}.orphaned-`;
   const now = Date.now();
   for (const entry of await readdir(cacheRoot)) {
-    if (!entry.startsWith(prefix)) {
+    if (!entry.startsWith(stagingPrefix) && !entry.startsWith(orphanedPrefix)) {
       continue;
     }
     if (isStagingStale(entry, now, checkAlive)) {
@@ -315,9 +344,11 @@ async function replaceIncompleteCache(
 
   try {
     await rename(staging, outDir);
-  } catch {
+  } catch (error) {
     if (!(await exists(completeMarker))) {
-      throw new Error(`Failed to publish generated cache at ${outDir}`);
+      throw new Error(`Failed to publish generated cache at ${outDir}`, {
+        cause: error,
+      });
     }
     await rm(staging, { recursive: true, force: true });
   }
@@ -325,10 +356,12 @@ async function replaceIncompleteCache(
 
 async function publishStaging(staging: string, outDir: string): Promise<void> {
   const completeMarker = path.join(outDir, ".complete");
+  let lastError: unknown;
   try {
     await rename(staging, outDir);
     return;
-  } catch {
+  } catch (error) {
+    lastError = error;
     // Target already exists: either a concurrent process published it first, or
     // an incomplete directory without `.complete` is sitting at `outDir`.
   }
@@ -346,6 +379,7 @@ async function publishStaging(staging: string, outDir: string): Promise<void> {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw error;
       }
+      lastError = error;
       if (await exists(completeMarker)) {
         await rm(staging, { recursive: true, force: true });
         return;
@@ -371,13 +405,18 @@ async function publishStaging(staging: string, outDir: string): Promise<void> {
     return;
   }
 
-  throw new Error(`Failed to publish generated cache at ${outDir}`);
+  throw new Error(`Failed to publish generated cache at ${outDir}`, {
+    cause: lastError,
+  });
 }
 
 async function pruneOldCaches(
   cacheRoot: string,
   currentCacheName: string,
   specPath: string,
+  optionsKey: string,
+  currentCreatedAt: number,
+  pruneGraceMs: number,
 ): Promise<void> {
   let entries: string[];
   try {
@@ -395,12 +434,25 @@ async function pruneOldCaches(
       continue;
     }
     try {
-      const marker = await readFile(path.join(entryDir, ".complete"), "utf8");
+      const markerPath = path.join(entryDir, ".complete");
+      const marker = await readFile(markerPath, "utf8");
       const parsed: unknown = JSON.parse(marker);
       if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        Reflect.get(parsed, "spec") === specPath
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Reflect.get(parsed, "spec") !== specPath ||
+        Reflect.get(parsed, "options") !== optionsKey
+      ) {
+        continue;
+      }
+      const rawCreatedAt = Reflect.get(parsed, "createdAt");
+      const entryCreatedAt =
+        typeof rawCreatedAt === "number" && Number.isFinite(rawCreatedAt)
+          ? rawCreatedAt
+          : (await stat(markerPath)).mtimeMs;
+      if (
+        entryCreatedAt <= currentCreatedAt &&
+        Date.now() - entryCreatedAt >= pruneGraceMs
       ) {
         await rm(entryDir, { recursive: true, force: true });
       }
@@ -415,7 +467,8 @@ async function generateInto(
   specPath: string,
   generate: GenerateFn,
   checkAlive: (pid: number) => boolean,
-  generatorOptions?: NormalizedGeneratorOptions,
+  generatorOptions: NormalizedGeneratorOptions | undefined,
+  pruneGraceMs: number,
 ): Promise<string> {
   const cacheRoot = path.dirname(outDir);
   await mkdir(cacheRoot, { recursive: true });
@@ -440,13 +493,22 @@ async function generateInto(
         : {}),
     };
     await generate(generateInput);
+    const createdAt = Date.now();
+    const optionsKey = optionsFingerprint(generatorOptions);
     await writeFile(
       path.join(staging, ".complete"),
-      JSON.stringify({ spec: specPath }),
+      JSON.stringify({ createdAt, options: optionsKey, spec: specPath }),
       "utf8",
     );
     await publishStaging(staging, outDir);
-    await pruneOldCaches(cacheRoot, path.basename(outDir), specPath);
+    await pruneOldCaches(
+      cacheRoot,
+      path.basename(outDir),
+      specPath,
+      optionsKey,
+      createdAt,
+      pruneGraceMs,
+    );
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
@@ -464,7 +526,7 @@ async function ensureGeneratedForInputs(
   const normalizedOptions = normalizeGeneratorOptions(options, options.baseDir);
   const cacheRoot = options.cacheDir
     ? path.resolve(options.baseDir ?? process.cwd(), options.cacheDir)
-    : defaultCacheRoot(specPath);
+    : defaultCacheRoot(specPath, options.baseDir);
   const outDir = path.join(
     cacheRoot,
     cacheKey(content, craftVersion(), referencedFiles, normalizedOptions),
@@ -485,6 +547,7 @@ async function ensureGeneratedForInputs(
     options.generate ?? defaultGenerate,
     options.isProcessAlive ?? isProcessAlive,
     normalizedOptions,
+    options.pruneGraceMs ?? DEFAULT_PRUNE_GRACE_MS,
   );
   inFlight.set(outDir, task);
   try {

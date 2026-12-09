@@ -11,6 +11,7 @@
     "demo": "pnpm mapper && node --import @apical-ts/content-mapper/register ./src/runtime.ts",
     "bundle": "pnpm mapper && node ./scripts/bundle.mjs",
     "bundle:vite": "pnpm mapper && vite build",
+    "test": "node --import @apical-ts/content-mapper/register ./src/runtime.ts && node ./scripts/bundle.mjs && vite build",
     "clean": "rm -rf .apical dist-vite"
   },
   "dependencies": {
