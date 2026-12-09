@@ -167,6 +167,13 @@ before the mapper is asked anything, and an `http(s)` `$ref` inside the spec
 fails in apical's ref parser, which only reads files. Download the document, or
 generate a local copy in CI, then import that path.
 
+TypeScript 7.1 also rejects `.json` (and compound extensions ending in `.json`)
+in `contentMappers[].extensions` (`TS18066`). If your spec is JSON, create a
+symlink (`ln -s petstore.json petstore.yaml`) and import `./petstore.yaml`
+instead: JSON is valid YAML 1.2, so both the mapper and `@apical-ts/craft` read
+it as-is without duplicating the file (on Windows, symlinks require Developer
+Mode and `git config core.symlinks true`).
+
 ## Trade-offs
 
 Importing the spec is the whole point, so it cuts both ways: generation happens

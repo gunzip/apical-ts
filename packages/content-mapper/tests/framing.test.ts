@@ -56,6 +56,24 @@ describe("takeFrame", () => {
     expect(takeFrame(Buffer.from("X-Nope: 1\r\n\r\n{}"))).toBeUndefined();
   });
 
+  it("ignores header names that merely end in Content-Length", () => {
+    expect(
+      takeFrame(Buffer.from("X-Content-Length: 2\r\n\r\n{}")),
+    ).toBeUndefined();
+
+    expect(
+      takeFrame(
+        Buffer.from('X-Content-Length: 2\r\nContent-Length: 8\r\n\r\n{"id":3}'),
+      )?.body,
+    ).toBe('{"id":3}');
+
+    const buffer = Buffer.concat([
+      Buffer.from("X-Content-Length: 2\r\n\r\n"),
+      frame('{"id":3}'),
+    ]);
+    expect(takeFrame(buffer)?.body).toBe('{"id":3}');
+  });
+
   it("skips a malformed header without Content-Length and reads the next valid frame", () => {
     const buffer = Buffer.concat([
       Buffer.from("X-Nope: 1\r\n\r\n"),

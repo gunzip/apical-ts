@@ -4,8 +4,8 @@ Import an OpenAPI document straight into TypeScript and use the apical-ts client
 without running code generation first. The `.yaml` import is resolved at type
 check time (TypeScript 7.1 content mapper) and at build or run time (bundler
 plugin and Node loader), and it exposes exactly what
-[`@apical-ts/craft`](../../apps/craft) generates: typed operation functions, zod
-schemas and the inferred model types.
+[`@apical-ts/craft`](https://www.npmjs.com/package/@apical-ts/craft) generates:
+typed operation functions, zod schemas and the inferred model types.
 
 ```ts
 import { getPetById, type Pet } from "./petstore.yaml";
@@ -270,6 +270,12 @@ it is the same price whether the client was generated ahead of time or not.
   rejects before any mapper runs) nor as an `http(s)` `$ref` inside the spec,
   which apical's ref parser cannot fetch. Download the spec and its referenced
   files, then import the local path.
+- JSON entry specs cannot be imported as `.json`: TypeScript 7.1 rejects `.json`
+  (and compound extensions ending in `.json`) in `contentMappers[].extensions`
+  with `TS18066`. Since JSON is valid YAML 1.2, create a symlink next to the
+  JSON spec (`ln -s petstore.json petstore.yaml`) and import `./petstore.yaml`
+  instead (on Windows, symlinks require Developer Mode and
+  `git config core.symlinks true`).
 - Webpack and Jest have no integration yet; Node, esbuild, tsup, Vite, Vitest
   and Rollup are covered.
 

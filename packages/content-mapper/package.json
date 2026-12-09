@@ -64,7 +64,8 @@
   "author": "gunzip",
   "license": "MIT",
   "dependencies": {
-    "@apical-ts/craft": "workspace:^"
+    "@apical-ts/craft": "workspace:^",
+    "js-yaml": "^4.3.2"
   },
   "peerDependencies": {
     "@standard-schema/spec": "^1.0.0",
@@ -78,6 +79,7 @@
   },
   "devDependencies": {
     "@tsconfig/node24": "catalog:",
+    "@types/js-yaml": "^4.0.9",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

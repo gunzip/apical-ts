@@ -143,6 +143,43 @@ describe("extractExternalRefs", () => {
       "/app/response.yaml",
     ]);
   });
+
+  it("ignores $ref substrings inside plain and multiline quoted scalars", () => {
+    const yaml = [
+      "openapi: 3.0.4",
+      "info:",
+      "  summary: See $ref:./README.md for details",
+      '  description: "First line',
+      "$ref: ./multiline.yaml",
+      '"',
+      "paths:",
+      "  /real:",
+      "    $ref: ./real.yaml",
+    ].join("\n");
+
+    expect(extractExternalRefs(yaml, "/app/openapi.yaml")).toEqual([
+      "/app/real.yaml",
+    ]);
+  });
+
+  it("handles YAML anchors and aliases without infinite loops", () => {
+    const yaml = [
+      "openapi: 3.0.4",
+      "components:",
+      "  schemas:",
+      "    Shared: &shared",
+      "      $ref: ./shared.yaml",
+      "    Alias: *shared",
+      "paths:",
+      "  /real:",
+      "    $ref: ./real.yaml",
+    ].join("\n");
+
+    expect(extractExternalRefs(yaml, "/app/openapi.yaml")).toEqual([
+      "/app/shared.yaml",
+      "/app/real.yaml",
+    ]);
+  });
 });
 
 describe("collectSpecInputs", () => {

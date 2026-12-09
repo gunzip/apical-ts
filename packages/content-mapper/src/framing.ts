@@ -26,7 +26,7 @@ export function takeFrame(buffer: Buffer): Frame | undefined {
       return undefined;
     }
     const header = buffer.subarray(offset, headerEnd).toString("ascii");
-    const match = /content-length:\s*(\d+)/i.exec(header);
+    const match = /(?:^|\r\n)content-length:\s*(\d+)/i.exec(header);
     const length = match?.[1] ? Number(match[1]) : Number.NaN;
     const bodyStart = headerEnd + HEADER_SEPARATOR.length;
     if (!Number.isFinite(length)) {

@@ -124,6 +124,26 @@ function getWatchFileHook(
   return undefined;
 }
 
+async function loadOpenApiModule(
+  specPath: string,
+  options: PluginOptions,
+): Promise<{
+  contents: string;
+  loader: "ts";
+  resolveDir: string;
+  watchFiles: string[];
+}> {
+  const { code, watchFiles } = await withStdoutSuppressed(() =>
+    buildVirtualModuleWithDeps(specPath, toEnsureGeneratedOptions(options)),
+  );
+  return {
+    contents: code,
+    loader: "ts" as const,
+    resolveDir: path.dirname(specPath),
+    watchFiles,
+  };
+}
+
 /**
  * esbuild and tsup (`tsup.config.ts` → `esbuildPlugins: [apicalOas()]`).
  *
@@ -153,20 +173,25 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
         };
       });
 
-      build.onLoad({ filter: /.*/, namespace: NAMESPACE }, async (args) => {
-        const { code, watchFiles } = await withStdoutSuppressed(() =>
-          buildVirtualModuleWithDeps(
-            args.path,
-            toEnsureGeneratedOptions(options),
-          ),
-        );
-        return {
-          contents: code,
-          loader: "ts" as const,
-          resolveDir: path.dirname(args.path),
-          watchFiles,
-        };
-      });
+      build.onLoad({ filter: /.*/, namespace: NAMESPACE }, (args) =>
+        loadOpenApiModule(args.path, options),
+      );
+
+      // Handle specs resolved into the default `"file"` namespace (e.g. via
+      // `tsconfig.json` `paths` aliases or another resolver plugin).
+      build.onLoad(
+        { filter: SPEC_EXTENSION_PATTERN, namespace: "file" },
+        async (args) => {
+          if (
+            !isSpecId(args.path) ||
+            !matchesSpecFilter(args.path, options) ||
+            !(await isOpenApiFile(args.path))
+          ) {
+            return;
+          }
+          return loadOpenApiModule(args.path, options);
+        },
+      );
     },
   };
 }

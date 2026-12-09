@@ -71,6 +71,12 @@ describe("isOpenApiDocument", () => {
         "{ info: { note: '{ openapi: 3.0.4 }', items: [1, { swagger: '2.0' }] }, openapi: '3.1.0' }",
       ),
     ).toBe(true);
+    expect(isOpenApiDocument("swagger: 2.0\ninfo:\n  title: Legacy\n")).toBe(
+      true,
+    );
+    expect(
+      isOpenApiDocument("  openapi: 3.0.4\n  info:\n    title: Indented\n"),
+    ).toBe(true);
   });
 
   it("rejects non-OpenAPI YAML files and fragments", () => {
@@ -82,6 +88,10 @@ describe("isOpenApiDocument", () => {
     expect(isOpenApiDocument('{ info: { title: "openapi: 3.0.4" } }')).toBe(
       false,
     );
+    expect(
+      isOpenApiDocument('info:\n  description: "\nopenapi: 3.0.4\n"\n'),
+    ).toBe(false);
+    expect(isOpenApiDocument("---\nfoo: 1\n---\nopenapi: 3.0.4\n")).toBe(false);
     expect(isOpenApiDocument("openapi:\n  enabled: true\n")).toBe(false);
     expect(isOpenApiDocument("- item1\n- item2\n")).toBe(false);
     expect(isOpenApiDocument('{"name": "config"}')).toBe(false);

@@ -28,33 +28,33 @@ const FALLBACK_TEXT = [
   "",
 ].join("\n");
 
-export interface Diagnostic {
+interface Diagnostic {
   code?: number;
   length: number;
   messageText: string;
   start: number;
 }
 
-export interface OptionDiagnostic {
+interface OptionDiagnostic {
   code: number;
   messageText: string;
   path: Array<string | number>;
 }
 
-export interface TransformResult {
+interface TransformResult {
   diagnostics?: Diagnostic[];
   extension: string;
   text: string;
 }
 
-export interface JsonRpcRequest {
+interface JsonRpcRequest {
   id?: number | string;
   jsonrpc: "2.0";
   method: string;
   params?: Record<string, unknown>;
 }
 
-export interface JsonRpcResponse {
+interface JsonRpcResponse {
   error?: { code: number; message: string };
   id: number | string | null;
   jsonrpc: "2.0";
@@ -67,6 +67,8 @@ export interface ProtocolOptions {
     specPath: string,
     options?: EnsureGeneratedOptions,
   ) => Promise<string>;
+  /** Invoked when the client sends an `exit` request or notification. */
+  onExit?: () => void;
 }
 
 export interface ProtocolHandler {
@@ -79,7 +81,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-export function parseRequest(raw: string): ParsedRequest {
+function parseRequest(raw: string): ParsedRequest {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -154,6 +156,12 @@ function toOptionDiagnostic(
   };
 }
 
+const KNOWN_PROJECT_OPTIONS = new Set([
+  "cacheDir",
+  "extraProps",
+  "formatOverrides",
+]);
+
 function parseProjectOptions(params: Record<string, unknown> | undefined): {
   diagnostics: OptionDiagnostic[];
   options?: EnsureGeneratedOptions;
@@ -181,6 +189,16 @@ function parseProjectOptions(params: Record<string, unknown> | undefined): {
 
   const effectiveBaseDir = baseDir ?? process.cwd();
   const diagnostics: OptionDiagnostic[] = [];
+
+  for (const key of Object.keys(rawOptions)) {
+    if (!KNOWN_PROJECT_OPTIONS.has(key)) {
+      diagnostics.push({
+        code: INVALID_OPTION_CODE,
+        messageText: `Unknown content mapper option "${key}". Supported options: cacheDir, extraProps, formatOverrides.`,
+        path: [key],
+      });
+    }
+  }
 
   const rawCacheDir = rawOptions["cacheDir"];
   let cacheDir: string | undefined;
@@ -338,6 +356,11 @@ export function createProtocolHandler(
         }
         case "shutdown": {
           projects.clear();
+          return respond(null);
+        }
+        case "exit": {
+          projects.clear();
+          options.onExit?.();
           return respond(null);
         }
         default:

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -39,8 +40,9 @@ const CACHE_DIR_ENV = "APICAL_CACHE_DIR";
  */
 const STALE_STAGING_MAX_AGE_MS = 10 * 60 * 1000;
 
-const STAGING_DIR_PATTERN =
-  /\.(?:staging|orphaned)-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
+const HASH_TEMP_PATTERN =
+  /^[a-f0-9]{16}\.(?:staging|orphaned)-(\d+)-(\d+)(?:-[a-f0-9]+)?$/;
+const HASH_RECOVER_LOCK_PATTERN = /^[a-f0-9]{16}\.recover-lock$/;
 const CACHE_ENTRY_PATTERN = /^[a-f0-9]{16}$/;
 const DEFAULT_PRUNE_GRACE_MS = 60_000;
 const RECOVER_WAIT_MS = 20;
@@ -88,6 +90,7 @@ const require = createRequire(import.meta.url);
 /** One generation per output directory, shared by every concurrent caller. */
 const inFlight = new Map<string, Promise<string>>();
 
+const stdoutSuppressed = new AsyncLocalStorage<boolean>();
 let suppressing = 0;
 let originalWrite: typeof process.stdout.write | undefined;
 
@@ -95,23 +98,34 @@ let originalWrite: typeof process.stdout.write | undefined;
  * apical-ts reports progress on stdout. Inside a stdio JSON-RPC channel that
  * would corrupt the framing, so generation runs with stdout pointing at stderr.
  *
- * The counter keeps concurrent generations (a bundler loading several specs at
- * once) from restoring the stream out of order.
+ * `AsyncLocalStorage` scopes redirection to async work started inside
+ * `withStdoutSuppressed` so unrelated host writes on `stdout` are left alone,
+ * while the counter keeps concurrent generations from restoring the stream out
+ * of order.
  */
 export async function withStdoutSuppressed<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   if (suppressing === 0) {
-    originalWrite = process.stdout.write;
-    process.stdout.write = ((chunk: unknown, ...rest: unknown[]) =>
-      (process.stderr.write as (...args: unknown[]) => boolean)(
+    const orig = process.stdout.write;
+    originalWrite = orig;
+    process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+      if (stdoutSuppressed.getStore()) {
+        return (process.stderr.write as (...args: unknown[]) => boolean)(
+          chunk,
+          ...rest,
+        );
+      }
+      return (orig as (...args: unknown[]) => boolean).call(
+        process.stdout,
         chunk,
         ...rest,
-      )) as typeof process.stdout.write;
+      );
+    }) as typeof process.stdout.write;
   }
   suppressing += 1;
   try {
-    return await fn();
+    return await stdoutSuppressed.run(true, fn);
   } finally {
     suppressing -= 1;
     if (suppressing === 0 && originalWrite) {
@@ -199,7 +213,7 @@ function updateHashWithGeneratorOptions(
  * Stable fingerprint of normalized generator options (`extraProps` and
  * `formatOverrides`), used to scope cache pruning to matching option sets.
  */
-export function optionsFingerprint(
+function optionsFingerprint(
   generatorOptions?: NormalizedGeneratorOptions,
 ): string {
   const hash = createHash("sha256").update(
@@ -279,7 +293,7 @@ function isStagingStale(
   now: number,
   checkAlive: (pid: number) => boolean,
 ): boolean {
-  const match = STAGING_DIR_PATTERN.exec(entry);
+  const match = HASH_TEMP_PATTERN.exec(entry);
   if (!match) {
     return false;
   }
@@ -302,56 +316,62 @@ async function isRecoverLockStale(lockDir: string): Promise<boolean> {
 
 async function removeStaleStaging(
   cacheRoot: string,
-  cacheName: string,
   checkAlive: (pid: number) => boolean,
 ): Promise<void> {
-  const stagingPrefix = `${cacheName}.staging-`;
-  const orphanedPrefix = `${cacheName}.orphaned-`;
   const now = Date.now();
   for (const entry of await readdir(cacheRoot)) {
-    if (!entry.startsWith(stagingPrefix) && !entry.startsWith(orphanedPrefix)) {
+    if (HASH_RECOVER_LOCK_PATTERN.test(entry)) {
+      const lockDir = path.join(cacheRoot, entry);
+      if (await isRecoverLockStale(lockDir)) {
+        await rm(lockDir, { recursive: true, force: true });
+      }
       continue;
     }
     if (isStagingStale(entry, now, checkAlive)) {
       await rm(path.join(cacheRoot, entry), { recursive: true, force: true });
     }
   }
-  const lockDir = path.join(cacheRoot, `${cacheName}.recover-lock`);
-  if (await isRecoverLockStale(lockDir)) {
-    await rm(lockDir, { recursive: true, force: true });
-  }
 }
 
 async function replaceIncompleteCache(
   staging: string,
   outDir: string,
-): Promise<void> {
+): Promise<string | undefined> {
   const completeMarker = path.join(outDir, ".complete");
   if (await exists(completeMarker)) {
     await rm(staging, { recursive: true, force: true });
-    return;
+    return undefined;
   }
 
   // Move the incomplete directory aside atomically while holding the lock so
   // concurrent processes cannot race on removing or replacing `outDir`.
+  // Deleting `orphaned` happens after releasing the lock so waiting callers do
+  // not time out during recursive removal of large caches.
   const orphaned = `${outDir}.orphaned-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+  let movedAside = false;
   try {
     await rename(outDir, orphaned);
+    movedAside = true;
   } catch {
     // Another process may have already removed `outDir`.
   }
-  await rm(orphaned, { recursive: true, force: true });
 
   try {
     await rename(staging, outDir);
   } catch (error) {
+    if (movedAside) {
+      await rm(orphaned, { recursive: true, force: true });
+    }
     if (!(await exists(completeMarker))) {
       throw new Error(`Failed to publish generated cache at ${outDir}`, {
         cause: error,
       });
     }
     await rm(staging, { recursive: true, force: true });
+    return undefined;
   }
+
+  return movedAside ? orphaned : undefined;
 }
 
 async function publishStaging(staging: string, outDir: string): Promise<void> {
@@ -392,11 +412,15 @@ async function publishStaging(staging: string, outDir: string): Promise<void> {
       continue;
     }
 
+    let orphaned: string | undefined;
     try {
-      await replaceIncompleteCache(staging, outDir);
+      orphaned = await replaceIncompleteCache(staging, outDir);
       return;
     } finally {
       await rm(lockDir, { recursive: true, force: true });
+      if (orphaned) {
+        await rm(orphaned, { recursive: true, force: true });
+      }
     }
   }
 
@@ -472,7 +496,7 @@ async function generateInto(
 ): Promise<string> {
   const cacheRoot = path.dirname(outDir);
   await mkdir(cacheRoot, { recursive: true });
-  await removeStaleStaging(cacheRoot, path.basename(outDir), checkAlive);
+  await removeStaleStaging(cacheRoot, checkAlive);
 
   if (await exists(path.join(outDir, ".complete"))) {
     return outDir;
@@ -582,7 +606,7 @@ export async function ensureGenerated(
  * Every line is a plain re-export on purpose. Binding the operations into a
  * ready-made object (`export default configureOperations(...)`) looks friendlier
  * but makes every operation and every zod schema reachable from module scope,
- * which defeats tree-shaking: the same Petstore bundle grows from 9.8 kB to
+ * which defeats tree-shaking: the same Petstore bundle grows from 9.0 kB to
  * 34.7 kB minified.
  */
 export function buildFacade(

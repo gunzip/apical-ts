@@ -282,6 +282,40 @@ describe("ensureGenerated", () => {
     await expect(stat(staleOrphaned)).rejects.toThrow();
   });
 
+  it("clears stale staging, orphaned and recover-lock entries from other spec hashes without touching unrelated files", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const otherKey = "0123456789abcdef";
+    const staleStaging = path.join(cacheDir, `${otherKey}.staging-42-1`);
+    const staleOrphaned = path.join(
+      cacheDir,
+      `${otherKey}.orphaned-42-1-deadbeef`,
+    );
+    const staleLock = path.join(cacheDir, `${otherKey}.recover-lock`);
+    const unrelatedFile = path.join(cacheDir, "notes.txt");
+    const unrelatedDir = path.join(cacheDir, "not-a-hash.staging-42-1");
+
+    await mkdir(staleStaging, { recursive: true });
+    await mkdir(staleOrphaned, { recursive: true });
+    await mkdir(staleLock, { recursive: true });
+    const staleTime = new Date(Date.now() - 11 * 60 * 1000);
+    await utimes(staleLock, staleTime, staleTime);
+    await writeFile(unrelatedFile, "keep me", "utf8");
+    await mkdir(unrelatedDir, { recursive: true });
+
+    await ensureGenerated(spec, {
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    await expect(stat(staleStaging)).rejects.toThrow();
+    await expect(stat(staleOrphaned)).rejects.toThrow();
+    await expect(stat(staleLock)).rejects.toThrow();
+    await expect(stat(unrelatedFile)).resolves.toBeTruthy();
+    await expect(stat(unrelatedDir)).resolves.toBeTruthy();
+  });
+
   it("preserves active staging directories owned by a live concurrent process", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\n");
@@ -789,6 +823,30 @@ describe("withStdoutSuppressed", () => {
     ).rejects.toThrow("nope");
 
     expect(process.stdout.write).toBe(original);
+  });
+
+  it("only redirects writes inside the suppressed async context", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+
+    const suppressedTask = withStdoutSuppressed(async () => {
+      process.stdout.write("suppressed\n");
+      await gate;
+    });
+
+    process.stdout.write("outside\n");
+    resolveGate();
+    await suppressedTask;
+
+    expect(stderr).toHaveBeenCalledWith("suppressed\n");
+    expect(stderr).not.toHaveBeenCalledWith("outside\n");
+    expect(stdout).toHaveBeenCalledWith("outside\n");
+    expect(stdout).not.toHaveBeenCalledWith("suppressed\n");
   });
 });
 

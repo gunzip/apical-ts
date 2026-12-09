@@ -43,6 +43,7 @@ interface ResolveResult {
 
 interface CapturedPlugin {
   load?: (args: { namespace: string; path: string }) => unknown;
+  loadFile?: (args: { namespace: string; path: string }) => unknown;
   resolve?: (args: {
     importer: string;
     path: string;
@@ -53,8 +54,12 @@ interface CapturedPlugin {
 function setupEsbuild(options?: PluginOptions): CapturedPlugin {
   const captured: CapturedPlugin = {};
   apicalOas(options).setup({
-    onLoad(_options, callback) {
-      captured.load = callback;
+    onLoad(loadOptions, callback) {
+      if (loadOptions.namespace === "file") {
+        captured.loadFile = callback;
+      } else {
+        captured.load = callback;
+      }
     },
     onResolve(_options, callback) {
       captured.resolve = callback;
@@ -189,6 +194,36 @@ describe("apicalOas (esbuild)", () => {
     expect(result.watchFiles).toEqual([entryFile, schemaFile]);
     expect(result.contents).toContain("client/index.ts");
     expect(result.contents).toContain("schemas/index.ts");
+  });
+
+  it("loads OpenAPI specs resolved into the file namespace (e.g. tsconfig paths) and leaves non-OpenAPI files alone", async () => {
+    const configPath = path.join(cacheDir, "config.yaml");
+    await writeFile(configPath, "port: 3000\n", "utf8");
+
+    const unfiltered = setupEsbuild();
+    const result = (await unfiltered.loadFile!({
+      namespace: "file",
+      path: FIXTURE,
+    })) as LoadResult;
+
+    expect(result.loader).toBe("ts");
+    expect(result.resolveDir).toBe(path.dirname(FIXTURE));
+    expect(result.contents).toContain("client/index.ts");
+
+    await expect(
+      unfiltered.loadFile!({
+        namespace: "file",
+        path: configPath,
+      }),
+    ).resolves.toBeUndefined();
+
+    const filtered = setupEsbuild({ exclude: /mini\.yaml$/ });
+    await expect(
+      filtered.loadFile!({
+        namespace: "file",
+        path: FIXTURE,
+      }),
+    ).resolves.toBeUndefined();
   });
 });
 

@@ -332,4 +332,82 @@ describe("createProtocolHandler", () => {
       ],
     });
   });
+
+  it("reports unknown tsconfig contentMappers option keys while keeping valid options", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+
+    const opened = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          options: {
+            extraProp: "strict",
+            extraProps: "loose",
+          },
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(opened?.error).toBeUndefined();
+    expect(opened?.result).toEqual({
+      optionDiagnostics: [
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("Unknown content mapper option"),
+          path: ["extraProp"],
+        },
+      ],
+    });
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/repo/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenCalledWith("/repo/petstore.yaml", {
+      baseDir: "/repo",
+      extraProps: "loose",
+    });
+  });
+
+  it("clears projects and notifies on exit without requiring stdin EOF", async () => {
+    const onExit = vi.fn();
+    const handler = createProtocolHandler({
+      buildModule: async () => FACADE,
+      onExit,
+    });
+    await open(handler);
+
+    const exitResponse = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        method: "exit",
+      }),
+    );
+
+    expect(exitResponse).toBeUndefined();
+    expect(onExit).toHaveBeenCalledTimes(1);
+
+    const transformAfterExit = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/app/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+    expect(transformAfterExit?.error?.code).toBe(-32603);
+    expect(transformAfterExit?.error?.message).toContain(
+      "Project has not been opened",
+    );
+  });
 });

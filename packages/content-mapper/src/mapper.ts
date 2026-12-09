@@ -7,7 +7,12 @@ function write(response: unknown): void {
 }
 
 async function main(): Promise<void> {
-  const handler = createProtocolHandler();
+  let exiting = false;
+  const handler = createProtocolHandler({
+    onExit: () => {
+      exiting = true;
+    },
+  });
   let buffer: Buffer = Buffer.alloc(0);
 
   for await (const chunk of process.stdin) {
@@ -20,6 +25,10 @@ async function main(): Promise<void> {
       const response = await handler.handleMessage(frame.body);
       if (response) {
         write(response);
+      }
+      if (exiting) {
+        process.stdin.pause();
+        return;
       }
       frame = takeFrame(buffer);
     }
