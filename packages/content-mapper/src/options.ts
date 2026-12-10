@@ -23,11 +23,17 @@ export interface GeneratorOptions {
   extraProps?: ExtraPropsMode;
   /** Maps OpenAPI string `format` names to custom Zod schema imports. */
   formatOverrides?: FormatOverridesInput;
+  /** Also re-exports the generated route metadata under the `routes` namespace (off by default). */
+  includeRoutes?: boolean;
+  /** Also generates server operation wrappers and re-exports them under the `server` namespace (off by default). */
+  includeServer?: boolean;
 }
 
 export interface NormalizedGeneratorOptions {
   extraProps?: ExtraPropsMode;
   formatOverrides: StringFormatOverride[];
+  includeRoutes: boolean;
+  includeServer: boolean;
 }
 
 /**
@@ -301,6 +307,19 @@ export function normalizeGeneratorOptions(
     extraProps = options.extraProps;
   }
 
+  const includeFlags = [
+    ["includeRoutes", options?.includeRoutes],
+    ["includeServer", options?.includeServer],
+  ] as const;
+  for (const [name, value] of includeFlags) {
+    if (value !== undefined && typeof value !== "boolean") {
+      throw new OptionValidationError(
+        `Invalid ${name} "${String(value)}": expected a boolean.`,
+        [name],
+      );
+    }
+  }
+
   const rawOverrides = options?.formatOverrides;
   const overrides: StringFormatOverride[] = [];
   const seenFormats = new Set<string>();
@@ -351,5 +370,7 @@ export function normalizeGeneratorOptions(
   return {
     ...(extraProps !== undefined ? { extraProps } : {}),
     formatOverrides: overrides,
+    includeRoutes: options?.includeRoutes === true,
+    includeServer: options?.includeServer === true,
   };
 }

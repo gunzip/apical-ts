@@ -59,6 +59,8 @@ export interface GenerateInput {
   extraProps?: ExtraPropsMode;
   formatOverrides?: StringFormatOverride[];
   generateClient: boolean;
+  generateRoutes?: boolean;
+  generateServer?: boolean;
   input: string;
   output: string;
 }
@@ -365,6 +367,15 @@ function updateHashWithGeneratorOptions(
   if (generatorOptions?.extraProps && generatorOptions.extraProps !== "strip") {
     hash.update(`\0extraProps:${generatorOptions.extraProps}`);
   }
+  // Server generation changes the schemas output too (request body maps), so
+  // both flags belong in the key even though routes alone only adds facade
+  // targets.
+  if (generatorOptions?.includeRoutes) {
+    hash.update("\0includeRoutes");
+  }
+  if (generatorOptions?.includeServer) {
+    hash.update("\0includeServer");
+  }
 
   for (const override of generatorOptions?.formatOverrides ?? []) {
     hash.update(`\0format:${override.format}\0${override.importName}\0`);
@@ -578,6 +589,8 @@ async function generateAndPublish({
   try {
     const generateInput: GenerateInput = {
       generateClient: true,
+      ...(generatorOptions?.includeRoutes ? { generateRoutes: true } : {}),
+      ...(generatorOptions?.includeServer ? { generateServer: true } : {}),
       input: specPath,
       output: staging,
       ...(generatorOptions?.extraProps !== undefined
@@ -664,6 +677,8 @@ interface EnsuredGeneration {
   entryContent: Buffer;
   watchFiles: string[];
   watchDirs: string[];
+  /** Options the returned revision was generated with, so facade targets match. */
+  generatorOptions: NormalizedGeneratorOptions;
 }
 
 async function ensureGeneratedForInputs(
@@ -732,6 +747,7 @@ async function ensureGeneratedForInputs(
           entryContent: inputs.entryContent,
           watchFiles: inputs.watchFiles,
           watchDirs: inputs.watchDirs,
+          generatorOptions: normalizedOptions,
         };
       }
       if (pin === "lock-busy") {
@@ -789,6 +805,7 @@ async function ensureGeneratedForInputs(
         entryContent: outcome.inputs.entryContent,
         watchFiles: outcome.inputs.watchFiles,
         watchDirs: outcome.inputs.watchDirs,
+        generatorOptions: normalizedOptions,
       };
     }
 
@@ -868,6 +885,8 @@ export async function buildVirtualModuleWithDeps(
       includeClient: modules.client,
       includeRuntime: modules.client,
       includeSchemas: modules.schemas,
+      includeRoutes: ensured.generatorOptions.includeRoutes && modules.routes,
+      includeServer: ensured.generatorOptions.includeServer && modules.server,
       urlSpecifiers: options.urlSpecifiers === true,
     }),
     watchFiles,

@@ -222,6 +222,8 @@ describe("createProtocolHandler", () => {
             formatOverrides: {
               "tax-code": "./src/TaxCode.ts#TaxCode",
             },
+            includeRoutes: true,
+            includeServer: true,
           },
           projectHandle: "p1",
         },
@@ -243,6 +245,8 @@ describe("createProtocolHandler", () => {
       baseDir: "/repo",
       cacheDir: path.resolve("/repo", "./.cache/apical"),
       extraProps: "strict",
+      includeRoutes: true,
+      includeServer: true,
       formatOverrides: [
         {
           format: "tax-code",
@@ -346,6 +350,8 @@ describe("createProtocolHandler", () => {
             cacheDir: "  ",
             extraProps: "invalid",
             formatOverrides: { "tax-code": "./TaxCode.ts#123bad" },
+            includeRoutes: "yes",
+            includeServer: 1,
           },
           projectHandle: "p1",
         },
@@ -369,6 +375,16 @@ describe("createProtocolHandler", () => {
           code: INVALID_OPTION_CODE,
           messageText: expect.stringContaining("Invalid export name"),
           path: ["formatOverrides", "tax-code"],
+        },
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("includeRoutes"),
+          path: ["includeRoutes"],
+        },
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("includeServer"),
+          path: ["includeServer"],
         },
       ],
     });

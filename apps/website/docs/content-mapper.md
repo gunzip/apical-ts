@@ -149,12 +149,21 @@ The plugins mark the module side-effect free, so
 `import * as api from "./petstore.yaml"` tree-shakes to the operations the
 application actually calls.
 
+The spec import is flat by default: client operations, schemas and
+`globalConfig` come from the generated client. Generated server wrappers and
+route metadata are opt-in through `includeServer` and `includeRoutes` and are
+always re-exported under a `server` / `routes` namespace, so their helper names
+(`<id>Wrapper`, route metadata, the `routes` objects) stay out of the flat
+scope. Unused namespaces are plain `export * as` re-exports, so bundlers remove
+them when the application never imports them.
+
 ## Generator options
 
-Pass `extraProps` (`"strip"`, `"loose"`, or `"strict"`) and `formatOverrides` in
-`tsconfig.json` `contentMappers[].options`, and pass the same options to
-`apicalOas()` / `apicalOasRollup()` or `registerHook()` so type checking,
-bundling, and Node execution reuse the same cache entry:
+Pass `extraProps` (`"strip"`, `"loose"`, or `"strict"`), `formatOverrides`,
+`includeRoutes` and `includeServer` in `tsconfig.json`
+`contentMappers[].options`, and pass the same options to `apicalOas()` /
+`apicalOasRollup()` or `registerHook()` so type checking, bundling, and Node
+execution reuse the same cache entry:
 
 ```json
 {

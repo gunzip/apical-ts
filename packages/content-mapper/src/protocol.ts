@@ -161,6 +161,8 @@ const KNOWN_PROJECT_OPTIONS = new Set([
   "cacheDir",
   "extraProps",
   "formatOverrides",
+  "includeRoutes",
+  "includeServer",
 ]);
 
 function parseProjectOptions(params: Record<string, unknown> | undefined): {
@@ -194,7 +196,7 @@ function parseProjectOptions(params: Record<string, unknown> | undefined): {
     if (!KNOWN_PROJECT_OPTIONS.has(key)) {
       diagnostics.push({
         code: INVALID_OPTION_CODE,
-        messageText: `Unknown content mapper option "${key}". Supported options: baseDir, cacheDir, extraProps, formatOverrides.`,
+        messageText: `Unknown content mapper option "${key}". Supported options: baseDir, cacheDir, extraProps, formatOverrides, includeRoutes, includeServer.`,
         path: [key],
       });
     }
@@ -262,11 +264,45 @@ function parseProjectOptions(params: Record<string, unknown> | undefined): {
     }
   }
 
+  let includeRoutes: boolean | undefined;
+  if (rawOptions["includeRoutes"] !== undefined) {
+    try {
+      includeRoutes = normalizeGeneratorOptions(
+        {
+          includeRoutes: rawOptions[
+            "includeRoutes"
+          ] as GeneratorOptions["includeRoutes"],
+        },
+        effectiveBaseDir,
+      ).includeRoutes;
+    } catch (error) {
+      diagnostics.push(toOptionDiagnostic(error, ["includeRoutes"]));
+    }
+  }
+
+  let includeServer: boolean | undefined;
+  if (rawOptions["includeServer"] !== undefined) {
+    try {
+      includeServer = normalizeGeneratorOptions(
+        {
+          includeServer: rawOptions[
+            "includeServer"
+          ] as GeneratorOptions["includeServer"],
+        },
+        effectiveBaseDir,
+      ).includeServer;
+    } catch (error) {
+      diagnostics.push(toOptionDiagnostic(error, ["includeServer"]));
+    }
+  }
+
   const parsed: EnsureGeneratedOptions = {
     ...(baseDir !== undefined ? { baseDir } : {}),
     ...(cacheDir !== undefined ? { cacheDir } : {}),
     ...(extraProps !== undefined ? { extraProps } : {}),
     ...(formatOverrides.length > 0 ? { formatOverrides } : {}),
+    ...(includeRoutes === true ? { includeRoutes: true } : {}),
+    ...(includeServer === true ? { includeServer: true } : {}),
   };
 
   return {

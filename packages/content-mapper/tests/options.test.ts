@@ -9,21 +9,31 @@ import {
 
 describe("normalizeGeneratorOptions", () => {
   it("returns empty formatOverrides when omitted", () => {
-    expect(normalizeGeneratorOptions()).toEqual({ formatOverrides: [] });
+    expect(normalizeGeneratorOptions()).toEqual({
+      formatOverrides: [],
+      includeRoutes: false,
+      includeServer: false,
+    });
   });
 
   it("accepts valid extraProps modes and rejects invalid ones", () => {
     expect(normalizeGeneratorOptions({ extraProps: "strip" })).toEqual({
       extraProps: "strip",
       formatOverrides: [],
+      includeRoutes: false,
+      includeServer: false,
     });
     expect(normalizeGeneratorOptions({ extraProps: "loose" })).toEqual({
       extraProps: "loose",
       formatOverrides: [],
+      includeRoutes: false,
+      includeServer: false,
     });
     expect(normalizeGeneratorOptions({ extraProps: "strict" })).toEqual({
       extraProps: "strict",
       formatOverrides: [],
+      includeRoutes: false,
+      includeServer: false,
     });
 
     expect(() =>
@@ -31,6 +41,44 @@ describe("normalizeGeneratorOptions", () => {
         extraProps: "unknown" as "strip",
       }),
     ).toThrow(/Invalid extraProps/);
+  });
+
+  it("normalizes include flags and rejects non-boolean values", () => {
+    const catchError = (fn: () => unknown): unknown => {
+      try {
+        return fn();
+      } catch (error) {
+        return error;
+      }
+    };
+
+    expect(
+      normalizeGeneratorOptions({ includeRoutes: true, includeServer: true }),
+    ).toEqual({
+      formatOverrides: [],
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    const invalidRoutesError = catchError(() =>
+      normalizeGeneratorOptions({
+        includeRoutes: "yes" as unknown as boolean,
+      }),
+    );
+    expect(invalidRoutesError).toBeInstanceOf(OptionValidationError);
+    expect((invalidRoutesError as OptionValidationError).path).toEqual([
+      "includeRoutes",
+    ]);
+
+    const invalidServerError = catchError(() =>
+      normalizeGeneratorOptions({
+        includeServer: 1 as unknown as boolean,
+      }),
+    );
+    expect(invalidServerError).toBeInstanceOf(OptionValidationError);
+    expect((invalidServerError as OptionValidationError).path).toEqual([
+      "includeServer",
+    ]);
   });
 
   it("normalizes formatOverrides record entries and infers export names", () => {

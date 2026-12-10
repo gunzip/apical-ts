@@ -12,6 +12,10 @@ export interface BuildFacadeOptions {
   includeRuntime?: boolean;
   /** Re-export `schemas/index.ts` (defaults to `true`). */
   includeSchemas?: boolean;
+  /** Re-export `routes/index.ts` under the `routes` namespace (defaults to `false`). */
+  includeRoutes?: boolean;
+  /** Re-export `server/index.ts` under the `server` namespace (defaults to `false`). */
+  includeServer?: boolean;
   /** Percent-encode specifiers for URL-based resolvers (the Node ESM hook). */
   urlSpecifiers?: boolean;
 }
@@ -19,6 +23,8 @@ export interface BuildFacadeOptions {
 interface FacadeTarget {
   /** Path segments below the cache directory. */
   segments: [string, string];
+  /** Set for modules exported only under a namespace, so their helper names (wrapper functions, `routes` objects) stay out of the flat scope. */
+  namespace?: string;
 }
 
 const EXPORT_BLOCK_PATTERN = /export\s+(?:type\s+)?\{([^}]*)\}/g;
@@ -206,6 +212,13 @@ function facadeSpecifier(
  * runtime's own interface). A module whose exports collide is re-exported as a
  * namespace instead, which keeps every type reachable as
  * `import { runtime } from "./api.yaml"` while avoiding `TS2308`.
+ *
+ * The optional `server` and `routes` modules are always re-exported as
+ * namespaces: a flat re-export would mix their `<id>Wrapper` functions,
+ * `<id>ClientRoute`/`<id>ServerRoute` metadata and `routes` objects into the
+ * same scope as the client and schemas. A namespace the application never
+ * touches stays behind a pure re-export, so tree-shaking drops it together with
+ * everything only it reaches.
  */
 export async function buildFacade(
   specPath: string,
@@ -216,6 +229,8 @@ export async function buildFacade(
     includeClient = true,
     includeRuntime = true,
     includeSchemas = true,
+    includeRoutes = false,
+    includeServer = false,
     urlSpecifiers = false,
   } = options;
 
@@ -229,16 +244,29 @@ export async function buildFacade(
   if (includeRuntime) {
     targets.push({ segments: ["client", "runtime.ts"] });
   }
+  if (includeRoutes) {
+    targets.push({ segments: ["routes", "index.ts"], namespace: "routes" });
+  }
+  if (includeServer) {
+    targets.push({ segments: ["server", "index.ts"], namespace: "server" });
+  }
 
   const targetPaths = targets.map((target) =>
     path.join(outDir, ...target.segments),
   );
   const exportSets = await Promise.all(targetPaths.map(readExportedNames));
 
-  const reserved = new Set<string>();
-  for (const names of exportSets) {
-    for (const name of names) {
-      reserved.add(name);
+  // Only flat modules put names at the top level of the facade, so only their
+  // export names can collide with a namespace name. Names exported by other
+  // namespace modules (both generated indexes contain a `routes` object) live
+  // one level down and never collide.
+  const flatReserved = new Set<string>();
+  for (const [targetIndex, target] of targets.entries()) {
+    if (target.namespace !== undefined) {
+      continue;
+    }
+    for (const name of exportSets[targetIndex]!) {
+      flatReserved.add(name);
     }
   }
 
@@ -254,7 +282,17 @@ export async function buildFacade(
     );
     const names = exportSets[index]!;
 
-    if (![...names].some((name) => claimed.has(name))) {
+    if (target.namespace !== undefined && names.size === 0) {
+      // The directory was requested but the generator wrote nothing there
+      // (for example a spec whose operations are all client-only): emit no
+      // export for it.
+      continue;
+    }
+
+    if (
+      target.namespace === undefined &&
+      ![...names].some((name) => claimed.has(name))
+    ) {
       for (const name of names) {
         claimed.add(name);
       }
@@ -263,8 +301,8 @@ export async function buildFacade(
     }
 
     const namespace = uniqueNamespaceName(
-      namespaceBaseName(target.segments),
-      reserved,
+      target.namespace ?? namespaceBaseName(target.segments),
+      flatReserved,
       namespaces,
     );
     namespaces.add(namespace);
@@ -305,14 +343,19 @@ async function hasModules(directory: string): Promise<boolean> {
   return exported.size > 0;
 }
 
-export async function producedModules(
-  outDir: string,
-): Promise<{ client: boolean; schemas: boolean }> {
-  const [client, schemas] = await Promise.all([
+export async function producedModules(outDir: string): Promise<{
+  client: boolean;
+  schemas: boolean;
+  routes: boolean;
+  server: boolean;
+}> {
+  const [client, schemas, routes, server] = await Promise.all([
     hasModules(path.join(outDir, "client")),
     hasModules(path.join(outDir, "schemas")),
+    hasModules(path.join(outDir, "routes")),
+    hasModules(path.join(outDir, "server")),
   ]);
-  return { client, schemas };
+  return { client, schemas, routes, server };
 }
 
 /** Module served for a `.yaml` that no client was generated from. */

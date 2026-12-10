@@ -9,6 +9,11 @@ const cases = {
     code: `export * as api from "./petstore.yaml";`,
     external: ["zod"],
   },
+  "one operation + unused namespaces": {
+    code: `export { getPetById } from "./petstore.yaml";`,
+    external: ["zod"],
+    options: { includeRoutes: true, includeServer: true },
+  },
   "one operation, zod external": {
     code: `export { getPetById } from "./petstore.yaml";`,
     external: ["zod"],
@@ -19,14 +24,14 @@ const cases = {
   },
 };
 
-for (const [name, { code, external }] of Object.entries(cases)) {
+for (const [name, { code, external, options }] of Object.entries(cases)) {
   const result = await esbuild.build({
     bundle: true,
     external,
     format: "esm",
     minify: true,
     platform: "node",
-    plugins: [apicalOas()],
+    plugins: [apicalOas(options)],
     stdin: {
       contents: code,
       loader: "ts",

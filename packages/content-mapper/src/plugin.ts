@@ -53,6 +53,12 @@ function toEnsureGeneratedOptions(
     ...(options.formatOverrides !== undefined
       ? { formatOverrides: options.formatOverrides }
       : {}),
+    ...(options.includeRoutes !== undefined
+      ? { includeRoutes: options.includeRoutes }
+      : {}),
+    ...(options.includeServer !== undefined
+      ? { includeServer: options.includeServer }
+      : {}),
   };
 }
 

@@ -264,6 +264,26 @@ describe("cacheKey", () => {
     expect(overridesA).not.toBe(stripDefault);
   });
 
+  it("changes when server or route generation is requested", () => {
+    const base = cacheKey("a", "1.0.0");
+    const withRoutes = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({ includeRoutes: true }),
+    );
+    const withServer = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      normalizeGeneratorOptions({ includeServer: true }),
+    );
+
+    expect(withRoutes).not.toBe(base);
+    expect(withServer).not.toBe(base);
+    expect(withRoutes).not.toBe(withServer);
+  });
+
   it("changes with the linked node_modules directory for external caches", () => {
     const a = cacheKey(
       "a",
@@ -1620,6 +1640,31 @@ describe("ensureGenerated", () => {
     ).rejects.toThrow(/percent escape|%/);
   });
 
+  it("forwards include flags to the generator and caches each combination separately", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const generate = vi.fn(fakeClientGenerate());
+
+    const withServer = await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate,
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.mock.calls[0]![0].generateRoutes).toBe(true);
+    expect(generate.mock.calls[0]![0].generateServer).toBe(true);
+
+    const withoutServer = await ensureGenerated(spec, {
+      cacheDir: directory,
+      generate,
+    });
+
+    expect(withoutServer).not.toBe(withServer);
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
   it("reports YAML syntax errors instead of serving identifiable specs as text", async () => {
     const directory = await tempDir();
     const specPath = await specFile(directory, "openapi: 3.0.4\npaths: [\n");
@@ -1710,6 +1755,105 @@ describe("buildFacade", () => {
     expect(facade).not.toContain("export * as runtime from ");
   });
 
+  it("namespaces the route and server indexes when they are requested", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export const getPets = true;\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+      "routes/index.ts": "export const getPetsClientRoute = {};\n",
+      "server/index.ts": "export const getPets = true;\n",
+    });
+
+    const facade = await buildFacade(specPath, outDir, {
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    expect(facade).toContain("export * as routes from ");
+    expect(facade).toContain("export * as server from ");
+  });
+
+  it("skips a missing server index even when one was requested", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export const getPets = true;\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+      "routes/index.ts": "export const getPetsClientRoute = {};\n",
+    });
+
+    const facade = await buildFacade(specPath, outDir, {
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    expect(facade).toContain("export * as routes from ");
+    expect(facade).not.toContain("export * as server from ");
+  });
+
+  it("disambiguates a namespace that would shadow a plain export", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export const routes = true;\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+      "routes/index.ts": "export const getPetsClientRoute = {};\n",
+    });
+
+    const facade = await buildFacade(specPath, outDir, {
+      includeRoutes: true,
+    });
+
+    expect(facade).toContain("export * as routesModule from ");
+    expect(facade).not.toContain("export * as routes from ");
+  });
+
+  it("keeps a namespace name that matches a member of its own module", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export const getPets = true;\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+      "routes/index.ts": [
+        "export const getPetsClientRoute = {};",
+        "export const routes = { getPets: getPetsClientRoute };",
+      ].join("\n"),
+    });
+
+    const facade = await buildFacade(specPath, outDir, {
+      includeRoutes: true,
+    });
+
+    expect(facade).toContain("export * as routes from ");
+    expect(facade).not.toContain("export * as routesModule from ");
+  });
+
+  it("still disambiguates a namespace against another module's export", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts": "export const routes = true;\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": "export interface GlobalConfig {}\n",
+      "routes/index.ts": [
+        "export const getPetsClientRoute = {};",
+        "export const routes = { getPets: getPetsClientRoute };",
+      ].join("\n"),
+    });
+
+    const facade = await buildFacade(specPath, outDir, {
+      includeRoutes: true,
+    });
+
+    expect(facade).toContain("export * as routesModule from ");
+    expect(facade).not.toContain("export * as routes from ");
+  });
+
   it("preserves string and template literals with comment markers when detecting export collisions", async () => {
     const outDir = await tempDir();
     const specPath = "/app/specs/petstore.yaml";
@@ -1783,6 +1927,36 @@ describe("buildFacade", () => {
       const target = path.resolve(path.dirname(FIXTURE), specifier);
       await expect(stat(target)).resolves.toBeTruthy();
     }
+  });
+
+  it("re-exports generated server and route modules through namespaces", async () => {
+    const directory = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\npaths: {}\n");
+    const generate = vi.fn<GenerateFn>(async (options: GenerateInput) => {
+      await fakeClientGenerate()(options);
+      await writeTree(options.output, {
+        "routes/index.ts": [
+          "export const getPetsClientRoute = {};",
+          "export const routes = { getPets: getPetsClientRoute };",
+        ].join("\n"),
+        "server/index.ts": [
+          "export const getPetsWrapper = true;",
+          "export const routes = { getPets: getPetsWrapper };",
+        ].join("\n"),
+      });
+    });
+
+    const module = await buildVirtualModule(spec, {
+      cacheDir: directory,
+      generate,
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    expect(module).toContain("export * as routes from ");
+    expect(module).toContain("export * as server from ");
+    expect(generate.mock.calls[0]![0].generateRoutes).toBe(true);
+    expect(generate.mock.calls[0]![0].generateServer).toBe(true);
   });
 
   it("serves a non-OpenAPI fragment as its own text without invoking the generator", async () => {

@@ -120,6 +120,33 @@ bundling, and runtime execution share the same cache hash:
   `process.cwd()` for bundler plugins and Node hooks).
 - `cacheDir`: overrides the cache root per project (equivalent to
   `APICAL_CACHE_DIR`).
+- `includeRoutes`: also re-exports the generated route metadata from the spec,
+  under a `routes` namespace (default `false`).
+- `includeServer`: also re-exports the generated server handlers from the spec,
+  under a `server` namespace (default `false`).
+
+### Exports and namespaces
+
+By default the spec import is flat: the client operations, the schemas and
+`globalConfig` share one namespace, exactly like the generated `client/index.ts`
+does. The server and route indexes export wrapper functions and route metadata
+beside their own `routes` object, so both are always re-exported under a
+namespace instead of mixing their names with the flat ones:
+
+```ts
+import { getPetById } from "./petstore.yaml"; // flat, like the client
+
+// With includeRoutes and includeServer enabled:
+import { routes, server } from "./petstore.yaml";
+
+const handler = server.getPetByIdWrapper; // handler type: server.getPetByIdHandler
+const serverRoute = routes.getPetByIdServerRoute;
+```
+
+Both options are opt-in: they add files to every generation and to the cache
+key, and they are only paid by the apps that ask for them. The namespace exports
+are plain `export * as` re-exports, so bundlers drop them entirely when the
+application does not import `routes` or `server`.
 
 For Node runs with generator options, register the loader programmatically
 before importing the spec:
@@ -278,18 +305,20 @@ Both plugins run the same generator, so generation happens inside the build and
 there is no separate step to remember. Rollup gets `moduleSideEffects: false`
 from the plugin; esbuild reaches the same result through its own analysis.
 Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; you can also pass
-`{ include, exclude, cacheDir, extraProps, formatOverrides }` options (e.g.
+`{ include, exclude, cacheDir, extraProps, formatOverrides, includeRoutes, includeServer }`
+options (e.g.
 `apicalOasRollup({ include: /\.openapi\.ya?ml$/, extraProps: "strict" })`).
 
 Measured on the example in this repository (one operation and two operations,
 trimmed Petstore, zod kept external):
 
-| bundle                        | minified | gzip    |
-| ----------------------------- | -------- | ------- |
-| both operations, zod external | 9.0 kB   | 2.8 kB  |
-| one operation, zod external   | 4.6 kB   | 1.7 kB  |
-| one operation, zod bundled    | 94.7 kB  | 27.6 kB |
-| one operation, Vite build     | 5.8 kB   | 2.0 kB  |
+| bundle                                                 | minified | gzip    |
+| ------------------------------------------------------ | -------- | ------- |
+| both operations, zod external                          | 9.0 kB   | 2.8 kB  |
+| one operation, zod external                            | 4.6 kB   | 1.7 kB  |
+| one operation plus unused `server`/`routes` namespaces | 4.6 kB   | 1.7 kB  |
+| one operation, zod bundled                             | 94.7 kB  | 27.6 kB |
+| one operation, Vite build                              | 5.8 kB   | 2.0 kB  |
 
 The last rows are the part worth planning for: asking for schemas means asking
 for zod, which is 83 kB minified by itself. Runtime validation has a price, and
