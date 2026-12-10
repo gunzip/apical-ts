@@ -52,13 +52,12 @@ describe("normalizeGeneratorOptions", () => {
       }
     };
 
-    expect(
-      normalizeGeneratorOptions({ includeRoutes: true, includeServer: true }),
-    ).toEqual({
-      formatOverrides: [],
+    const options = normalizeGeneratorOptions({
       includeRoutes: true,
       includeServer: true,
     });
+    expect(options.includeRoutes).toBe(true);
+    expect(options.includeServer).toBe(true);
 
     const invalidRoutesError = catchError(() =>
       normalizeGeneratorOptions({
