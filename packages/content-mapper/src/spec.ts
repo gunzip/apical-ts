@@ -27,7 +27,13 @@ export interface ParsedSpecFile {
   content: string;
   document: unknown;
   mtimeMs: number;
+  parseError?: Error;
   size: number;
+}
+
+interface ParsedYamlDocument {
+  document: unknown;
+  parseError?: Error;
 }
 
 interface ParsedFileCacheEntry {
@@ -78,11 +84,13 @@ export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
   }
 
   const content = bytes.toString("utf8");
+  const yamlResult = parseYamlDocumentWithError(content);
   const parsed: ParsedFileCacheEntry = {
     file: {
       content,
-      document: parseYamlDocument(content),
+      document: yamlResult.document,
       mtimeMs: stats.mtimeMs,
+      ...(yamlResult.parseError ? { parseError: yamlResult.parseError } : {}),
       size: stats.size,
     },
     bytes,
@@ -139,14 +147,33 @@ export function matchesSpecFilter(
  * Returns `undefined` for malformed or multi-document inputs.
  */
 export function parseYamlDocument(content: string): unknown {
+  return parseYamlDocumentWithError(content).document;
+}
+
+function parseYamlDocumentWithError(content: string): ParsedYamlDocument {
   const withoutBom = content.replace(/^\uFEFF/, "");
   try {
-    return yaml.load(withoutBom, {
-      json: true,
-      schema: yaml.DEFAULT_SCHEMA,
-    });
-  } catch {
-    return undefined;
+    return {
+      document: yaml.load(withoutBom, {
+        json: true,
+        schema: yaml.DEFAULT_SCHEMA,
+      }),
+    };
+  } catch (error) {
+    return {
+      document: undefined,
+      parseError: error instanceof Error ? error : new Error(String(error)),
+    };
+  }
+}
+
+const OPENAPI_HEADER_PATTERN =
+  /^\s*(?:"openapi"|'openapi'|openapi|"swagger"|'swagger'|swagger)\s*:/m;
+
+/** Re-throws YAML syntax diagnostics for documents that identify as OpenAPI. */
+export function assertOpenApiYamlValid(spec: ParsedSpecFile): void {
+  if (spec.parseError && OPENAPI_HEADER_PATTERN.test(spec.content)) {
+    throw spec.parseError;
   }
 }
 
@@ -196,12 +223,14 @@ export function isOpenApiDocument(content: string): boolean {
  * Reuses `readSpecFile`, so each revision is read and parsed once.
  */
 export async function isOpenApiFile(filePath: string): Promise<boolean> {
+  let spec: ParsedSpecFile;
   try {
-    const { document } = await readSpecFile(filePath);
-    return documentLooksLikeOpenApi(document);
+    spec = await readSpecFile(filePath);
   } catch {
     return false;
   }
+  assertOpenApiYamlValid(spec);
+  return documentLooksLikeOpenApi(spec.document);
 }
 
 /**

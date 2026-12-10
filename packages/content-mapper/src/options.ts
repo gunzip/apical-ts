@@ -46,7 +46,7 @@ export class OptionValidationError extends Error {
 
 const VALID_EXTRA_PROPS = new Set<ExtraPropsMode>(["strip", "loose", "strict"]);
 const VALID_IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
-const URL_SPECIAL_CHARACTER_PATTERN = /[#?]/;
+const URL_SPECIAL_CHARACTER_PATTERN = /[#?%]/;
 // eslint-disable-next-line no-control-regex -- rejecting control characters is the point of this check.
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
 
@@ -96,37 +96,35 @@ function inferImportName(importTarget: string): string {
 }
 
 /**
- * Rejects path overrides whose emitted relative import cannot survive Node's
- * URL-based module resolution.
- *
- * `@apical-ts/craft` renders a path override as a literal relative import
- * specifier, without percent-encoding. Node reads `#` as a URL fragment and
- * `?` as a query string, so the generated import would silently resolve to the
- * wrong file or fail to load.
- *
- * Only the emitted relative target is checked: ancestor segments shared with
- * `baseDir` never appear in the specifier, and a project directory whose own
- * name holds `#` must not reject every override. This mirrors the reasoning in
- * craft's `facadeSpecifier`.
+ * Rejects path overrides whose generated-relative import cannot survive
+ * module resolution. Craft emits these imports literally, so URL syntax and
+ * percent escapes must be checked from the generated schema directory.
  */
-function assertUrlSafeOverridePath(
-  target: string,
-  format: string,
-  baseDir: string,
-  optionPath: Array<string | number>,
+export function assertUrlSafeFormatOverridePaths(
+  overrides: readonly StringFormatOverride[],
+  generatedSchemaDir: string,
 ): void {
-  const relativeTarget = path.relative(baseDir, target);
-  const urlCharacter = URL_SPECIAL_CHARACTER_PATTERN.exec(relativeTarget);
-  if (!urlCharacter && !CONTROL_CHARACTER_PATTERN.test(relativeTarget)) {
-    return;
+  for (const override of overrides) {
+    if (override.import.kind !== "path") {
+      continue;
+    }
+
+    const relativeTarget = path.relative(
+      generatedSchemaDir,
+      override.import.path,
+    );
+    const urlCharacter = URL_SPECIAL_CHARACTER_PATTERN.exec(relativeTarget);
+    if (!urlCharacter && !CONTROL_CHARACTER_PATTERN.test(relativeTarget)) {
+      continue;
+    }
+    const offending = urlCharacter
+      ? `"${urlCharacter[0]}"`
+      : "a control character";
+    throw new OptionValidationError(
+      `Invalid formatOverride path "${relativeTarget}" for format "${override.format}": Node reads ${offending} in a module specifier as URL syntax (a fragment, query, or percent escape), so the generated import would resolve to the wrong file or fail to load. Rename the file so its path relative to the generated schema contains no "#", "?", "%", or control characters.`,
+      ["formatOverrides", override.format],
+    );
   }
-  const offending = urlCharacter
-    ? `"${urlCharacter[0]}"`
-    : "a control character";
-  throw new OptionValidationError(
-    `Invalid formatOverride path "${relativeTarget}" for format "${format}": Node reads ${offending} in a module specifier as URL syntax (a fragment or query), so the generated import would resolve to the wrong file or fail to load. Rename the file so its path relative to the base directory contains no "#", "?" or control characters.`,
-    optionPath,
-  );
 }
 
 function parseOverrideMapping(
@@ -276,15 +274,12 @@ function normalizeOverrideEntry(
 }
 
 /**
- * Validates and normalizes `@apical-ts/craft` generator options, resolving any
- * relative `formatOverrides` filesystem paths against `baseDir`.
+ * Normalizes `@apical-ts/craft` generator options, resolving any relative
+ * `formatOverrides` filesystem paths against `baseDir`.
  *
- * Path overrides must stay URL-safe: Node reads `#` and `?` in a module
- * specifier as URL syntax, and craft emits the resolved path as a literal
- * relative import, so such a filename is rejected with
- * `OptionValidationError` instead of producing an import that resolves
- * elsewhere. Module specifiers are exempt because `#`-prefixed subpath imports
- * are legitimate package specifiers.
+ * Generated-relative path safety is validated separately once the selected
+ * cache location is known. Module specifiers are exempt because `#`-prefixed
+ * subpath imports are legitimate package specifiers.
  */
 export function normalizeGeneratorOptions(
   options?: GeneratorOptions,
@@ -343,17 +338,6 @@ export function normalizeGeneratorOptions(
       throw new OptionValidationError(
         "Invalid formatOverrides: expected an object map or an array.",
         ["formatOverrides"],
-      );
-    }
-  }
-
-  for (const override of overrides) {
-    if (override.import.kind === "path") {
-      assertUrlSafeOverridePath(
-        override.import.path,
-        override.format,
-        baseDir,
-        ["formatOverrides", override.format],
       );
     }
   }

@@ -157,6 +157,7 @@ function toOptionDiagnostic(
 }
 
 const KNOWN_PROJECT_OPTIONS = new Set([
+  "baseDir",
   "cacheDir",
   "extraProps",
   "formatOverrides",
@@ -166,7 +167,7 @@ function parseProjectOptions(params: Record<string, unknown> | undefined): {
   diagnostics: OptionDiagnostic[];
   options?: EnsureGeneratedOptions;
 } {
-  const baseDir = resolveProjectBaseDir(params);
+  let baseDir = resolveProjectBaseDir(params);
   const rawOptions = params?.["options"];
   if (rawOptions === undefined) {
     return {
@@ -187,18 +188,32 @@ function parseProjectOptions(params: Record<string, unknown> | undefined): {
     };
   }
 
-  const effectiveBaseDir = baseDir ?? process.cwd();
   const diagnostics: OptionDiagnostic[] = [];
 
   for (const key of Object.keys(rawOptions)) {
     if (!KNOWN_PROJECT_OPTIONS.has(key)) {
       diagnostics.push({
         code: INVALID_OPTION_CODE,
-        messageText: `Unknown content mapper option "${key}". Supported options: cacheDir, extraProps, formatOverrides.`,
+        messageText: `Unknown content mapper option "${key}". Supported options: baseDir, cacheDir, extraProps, formatOverrides.`,
         path: [key],
       });
     }
   }
+
+  const rawBaseDir = rawOptions["baseDir"];
+  if (rawBaseDir !== undefined) {
+    if (typeof rawBaseDir !== "string" || !rawBaseDir.trim()) {
+      diagnostics.push({
+        code: INVALID_OPTION_CODE,
+        messageText:
+          "Invalid content mapper option: baseDir must be a non-empty string",
+        path: ["baseDir"],
+      });
+    } else {
+      baseDir = path.resolve(baseDir ?? process.cwd(), rawBaseDir.trim());
+    }
+  }
+  const effectiveBaseDir = baseDir ?? process.cwd();
 
   const rawCacheDir = rawOptions["cacheDir"];
   let cacheDir: string | undefined;

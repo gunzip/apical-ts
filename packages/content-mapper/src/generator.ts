@@ -3,21 +3,25 @@ import { createHash, randomBytes, type Hash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   access,
+  lstat,
   mkdir,
   readFile,
+  readlink,
   readdir,
   rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   normalizeGeneratorOptions,
+  assertUrlSafeFormatOverridePaths,
   type ExtraPropsMode,
   type GeneratorOptions,
   type NormalizedGeneratorOptions,
@@ -30,6 +34,7 @@ import {
 } from "./refs.js";
 import {
   documentLooksLikeOpenApi,
+  assertOpenApiYamlValid,
   moduleSpecifier,
   readSpecFile,
 } from "./spec.js";
@@ -38,7 +43,7 @@ import {
  * Bumped when the generated layout or the facade changes, so a newer mapper
  * never reuses a cache written by an older one.
  */
-const CACHE_FORMAT = 2;
+const CACHE_FORMAT = 3;
 
 const CACHE_DIR_ENV = "APICAL_CACHE_DIR";
 
@@ -62,6 +67,8 @@ const LEGACY_READER_LEASE_PATTERN = /^([a-f0-9]{16})\.(\d+)$/;
 const PRUNE_LOCK_DIR = ".prune-lock";
 /** Recorded inside the prune lock directory so a dead owner is detected promptly. */
 const PRUNE_LOCK_OWNER_FILE = "owner";
+/** Serializes stale-lock reclamation and release. */
+const PRUNE_LOCK_RECLAIM_DIR = ".prune-lock-reclaim";
 const DEFAULT_PRUNE_GRACE_MS = 60_000;
 const RECOVER_WAIT_MS = 20;
 const RECOVER_MAX_WAIT_ATTEMPTS = 50;
@@ -239,6 +246,124 @@ async function exists(target: string): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+function resolveConsumerFormatOverrides(
+  options: NormalizedGeneratorOptions,
+  baseDir: string,
+): NormalizedGeneratorOptions {
+  const consumerPackageUrl = pathToFileURL(
+    path.join(baseDir, "package.json"),
+  ).href;
+  return {
+    ...options,
+    formatOverrides: options.formatOverrides.map((override) => {
+      if (
+        override.import.kind !== "module" ||
+        !override.import.specifier.startsWith("#")
+      ) {
+        return override;
+      }
+
+      try {
+        return {
+          ...override,
+          import: {
+            kind: "path",
+            path: fileURLToPath(
+              import.meta.resolve(
+                override.import.specifier,
+                consumerPackageUrl,
+              ),
+            ),
+          },
+        };
+      } catch (error) {
+        throw new Error(
+          `Unable to resolve formatOverride "${override.import.specifier}" for format "${override.format}" from ${baseDir}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    }),
+  };
+}
+
+async function findNodeModulesDirectory(
+  baseDir: string,
+): Promise<string | undefined> {
+  let directory = path.resolve(baseDir);
+  for (;;) {
+    const candidate = path.join(directory, "node_modules");
+    try {
+      if ((await stat(candidate)).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // Continue walking toward the filesystem root.
+    }
+
+    const parent = path.dirname(directory);
+    if (parent === directory) {
+      return undefined;
+    }
+    directory = parent;
+  }
+}
+
+async function linkProjectDependencies(
+  outputDir: string,
+  nodeModulesDir: string | undefined,
+): Promise<void> {
+  if (!nodeModulesDir) {
+    return;
+  }
+
+  await mkdir(outputDir, { recursive: true });
+  const linkPath = path.join(outputDir, "node_modules");
+  try {
+    const linkStats = await lstat(linkPath);
+    if (!linkStats.isSymbolicLink()) {
+      return;
+    }
+    const currentTarget = path.resolve(
+      path.dirname(linkPath),
+      await readlink(linkPath),
+    );
+    if (currentTarget === nodeModulesDir) {
+      return;
+    }
+    await rm(linkPath, { force: true });
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code !== "ENOENT"
+    ) {
+      throw error;
+    }
+  }
+
+  try {
+    await symlink(nodeModulesDir, linkPath, "junction");
+  } catch (error) {
+    if (
+      typeof error !== "object" ||
+      error === null ||
+      !("code" in error) ||
+      error.code !== "EEXIST"
+    ) {
+      throw error;
+    }
+    const linkStats = await lstat(linkPath);
+    if (
+      !linkStats.isSymbolicLink() ||
+      path.resolve(path.dirname(linkPath), await readlink(linkPath)) !==
+        nodeModulesDir
+    ) {
+      throw error;
+    }
   }
 }
 
@@ -426,7 +551,15 @@ async function removeStaleStaging(
 ): Promise<void> {
   const now = Date.now();
   for (const entry of await readdir(cacheRoot)) {
-    if (HASH_RECOVER_LOCK_PATTERN.test(entry) || entry === PRUNE_LOCK_DIR) {
+    if (entry === PRUNE_LOCK_DIR) {
+      await removeStalePruneLock(
+        cacheRoot,
+        path.join(cacheRoot, entry),
+        checkAlive,
+      );
+      continue;
+    }
+    if (HASH_RECOVER_LOCK_PATTERN.test(entry)) {
       const lockDir = path.join(cacheRoot, entry);
       if (await isRecoverLockStale(lockDir)) {
         await rm(lockDir, { recursive: true, force: true });
@@ -558,8 +691,8 @@ function readerScope(resolvedSpec: string, optionsKey: string): string {
  * not mark the previous one unpinned while this process may still serve it.
  * Other processes read these leases before pruning. The lease stays valid for
  * exactly as long as this process lives, so a long-lived compiler or dev
- * server keeps its revisions however long it runs. Best-effort: a missing
- * lease only weakens pruning, it never breaks generation.
+ * server keeps its revisions however long it runs. Failure to create a lease
+ * fails generation rather than returning a revision pruning may remove.
  */
 async function pinCacheEntry(
   cacheRoot: string,
@@ -575,13 +708,9 @@ async function pinCacheEntry(
   if (activeLeases.has(leaseKey) && (await exists(leasePath))) {
     return;
   }
-  try {
-    await mkdir(readersDir, { recursive: true });
-    await writeFile(leasePath, "", "utf8");
-    activeLeases.add(leaseKey);
-  } catch {
-    // Best-effort, as documented above.
-  }
+  await mkdir(readersDir, { recursive: true });
+  await writeFile(leasePath, "", "utf8");
+  activeLeases.add(leaseKey);
 }
 
 /**
@@ -621,12 +750,7 @@ async function collectPinnedCacheNames(
 ): Promise<Set<string>> {
   const pinned = new Set<string>();
   const readersDir = path.join(cacheRoot, READERS_DIR);
-  let entries: string[];
-  try {
-    entries = await readdir(readersDir);
-  } catch {
-    return pinned;
-  }
+  const entries = await readdir(readersDir);
 
   for (const entry of entries) {
     const leasePath = path.join(readersDir, entry);
@@ -695,6 +819,96 @@ async function isPruneLockStale(
   return isRecoverLockStale(lockDir);
 }
 
+async function ownsPruneLock(lockDir: string, token: string): Promise<boolean> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(path.join(lockDir, PRUNE_LOCK_OWNER_FILE), "utf8"),
+    );
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      Reflect.get(parsed, "token") === token
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function acquirePruneLockReclaim(
+  cacheRoot: string,
+  checkAlive: (pid: number) => boolean,
+): Promise<(() => Promise<void>) | undefined> {
+  const reclaimDir = path.join(cacheRoot, PRUNE_LOCK_RECLAIM_DIR);
+  for (let attempt = 0; attempt < PRUNE_LOCK_MAX_WAIT_ATTEMPTS; attempt += 1) {
+    try {
+      await mkdir(reclaimDir);
+      const token = randomBytes(16).toString("hex");
+      try {
+        await writeFile(
+          path.join(reclaimDir, PRUNE_LOCK_OWNER_FILE),
+          JSON.stringify({ at: Date.now(), pid: process.pid, token }),
+          "utf8",
+        );
+      } catch {
+        await rm(reclaimDir, { recursive: true, force: true });
+        return undefined;
+      }
+      return async () => {
+        if (await ownsPruneLock(reclaimDir, token)) {
+          await rm(reclaimDir, { recursive: true, force: true });
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        return undefined;
+      }
+      if (await isPruneLockStale(reclaimDir, checkAlive)) {
+        await rm(reclaimDir, { recursive: true, force: true });
+        continue;
+      }
+      await delay(RECOVER_WAIT_MS);
+    }
+  }
+  return undefined;
+}
+
+async function releasePruneLock(
+  cacheRoot: string,
+  lockDir: string,
+  token: string,
+  checkAlive: (pid: number) => boolean,
+): Promise<void> {
+  const releaseReclaim = await acquirePruneLockReclaim(cacheRoot, checkAlive);
+  if (!releaseReclaim) {
+    throw new Error(`Failed to release prune lock at ${lockDir}`);
+  }
+  try {
+    if (await ownsPruneLock(lockDir, token)) {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  } finally {
+    await releaseReclaim();
+  }
+}
+
+async function removeStalePruneLock(
+  cacheRoot: string,
+  lockDir: string,
+  checkAlive: (pid: number) => boolean,
+): Promise<void> {
+  const releaseReclaim = await acquirePruneLockReclaim(cacheRoot, checkAlive);
+  if (!releaseReclaim) {
+    return;
+  }
+  try {
+    if (await isPruneLockStale(lockDir, checkAlive)) {
+      await rm(lockDir, { recursive: true, force: true });
+    }
+  } finally {
+    await releaseReclaim();
+  }
+}
+
 /**
  * Acquires the per-cache-root lock that serializes lease scans, pinning and
  * pruning. Returns the release function, or `undefined` when the lock stayed
@@ -714,6 +928,7 @@ async function acquirePruneLock(
     return undefined;
   }
   for (let attempt = 0; attempt < PRUNE_LOCK_MAX_WAIT_ATTEMPTS; attempt += 1) {
+    const token = randomBytes(16).toString("hex");
     try {
       await mkdir(lockDir);
     } catch (error) {
@@ -721,8 +936,42 @@ async function acquirePruneLock(
         return undefined;
       }
       if (await isPruneLockStale(lockDir, checkAlive)) {
-        await rm(lockDir, { recursive: true, force: true });
-        continue;
+        const releaseReclaim = await acquirePruneLockReclaim(
+          cacheRoot,
+          checkAlive,
+        );
+        if (!releaseReclaim) {
+          return undefined;
+        }
+        try {
+          if (!(await isPruneLockStale(lockDir, checkAlive))) {
+            continue;
+          }
+          await rm(lockDir, { recursive: true, force: true });
+          try {
+            await mkdir(lockDir);
+          } catch (reacquireError) {
+            if ((reacquireError as NodeJS.ErrnoException).code === "EEXIST") {
+              continue;
+            }
+            return undefined;
+          }
+          try {
+            await writeFile(
+              path.join(lockDir, PRUNE_LOCK_OWNER_FILE),
+              JSON.stringify({ at: Date.now(), pid: process.pid, token }),
+              "utf8",
+            );
+          } catch {
+            await rm(lockDir, { recursive: true, force: true });
+            return undefined;
+          }
+          return async () => {
+            await releasePruneLock(cacheRoot, lockDir, token, checkAlive);
+          };
+        } finally {
+          await releaseReclaim();
+        }
       }
       await delay(RECOVER_WAIT_MS);
       continue;
@@ -731,7 +980,7 @@ async function acquirePruneLock(
     try {
       await writeFile(
         path.join(lockDir, PRUNE_LOCK_OWNER_FILE),
-        JSON.stringify({ at: Date.now(), pid: process.pid }),
+        JSON.stringify({ at: Date.now(), pid: process.pid, token }),
         "utf8",
       );
     } catch {
@@ -740,9 +989,7 @@ async function acquirePruneLock(
       await rm(lockDir, { recursive: true, force: true });
       return undefined;
     }
-    return async () => {
-      await rm(lockDir, { recursive: true, force: true });
-    };
+    return () => releasePruneLock(cacheRoot, lockDir, token, checkAlive);
   }
   return undefined;
 }
@@ -830,12 +1077,13 @@ async function pruneOldCaches(
   currentCreatedAt: number,
   pruneGraceMs: number,
   pinned: ReadonlySet<string>,
-): Promise<void> {
+): Promise<string[]> {
+  const renamedAside: string[] = [];
   let entries: string[];
   try {
     entries = await readdir(cacheRoot);
   } catch {
-    return;
+    return renamedAside;
   }
 
   for (const entry of entries) {
@@ -871,12 +1119,15 @@ async function pruneOldCaches(
         entryCreatedAt <= currentCreatedAt &&
         Date.now() - entryCreatedAt >= pruneGraceMs
       ) {
-        await rm(entryDir, { recursive: true, force: true });
+        const orphaned = `${entryDir}.orphaned-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`;
+        await rename(entryDir, orphaned);
+        renamedAside.push(orphaned);
       }
     } catch {
       // Leave entries from other specs, older formats, or active runs alone.
     }
   }
+  return renamedAside;
 }
 
 /**
@@ -909,6 +1160,7 @@ async function pinAndPrune(
   if (!release) {
     return "lock-busy";
   }
+  let prunedAside: string[] = [];
   try {
     if (
       !(await verifyPublishedEntry(path.join(cacheRoot, cacheName), cacheName))
@@ -917,7 +1169,7 @@ async function pinAndPrune(
     }
     await pinCacheEntry(cacheRoot, scope, cacheName);
     const pinned = await collectPinnedCacheNames(cacheRoot, checkAlive);
-    await pruneOldCaches(
+    prunedAside = await pruneOldCaches(
       cacheRoot,
       cacheName,
       specPath,
@@ -929,6 +1181,9 @@ async function pinAndPrune(
     return "pinned";
   } finally {
     await release();
+    await Promise.all(
+      prunedAside.map((entry) => rm(entry, { recursive: true, force: true })),
+    );
   }
 }
 
@@ -949,6 +1204,7 @@ async function generateAndPublish(
   generate: GenerateFn,
   checkAlive: (pid: number) => boolean,
   generatorOptions: NormalizedGeneratorOptions | undefined,
+  nodeModulesDir: string | undefined,
   pruneGraceMs: number,
   scope: string,
 ): Promise<GenerationOutcome> {
@@ -988,6 +1244,7 @@ async function generateAndPublish(
         : {}),
     };
     await generate(generateInput);
+    await linkProjectDependencies(staging, nodeModulesDir);
 
     const recheck = await collectSpecInputs(specPath);
     const recheckedKey = cacheKey(
@@ -1066,10 +1323,15 @@ async function ensureGeneratedForInputs(
   options: EnsureGeneratedOptions = {},
 ): Promise<EnsuredGeneration> {
   const resolvedSpec = path.resolve(specPath);
-  const normalizedOptions = normalizeGeneratorOptions(options, options.baseDir);
+  const consumerBaseDir = path.resolve(options.baseDir ?? process.cwd());
+  const normalizedOptions = resolveConsumerFormatOverrides(
+    normalizeGeneratorOptions(options, consumerBaseDir),
+    consumerBaseDir,
+  );
   const cacheRoot = options.cacheDir
-    ? path.resolve(options.baseDir ?? process.cwd(), options.cacheDir)
+    ? path.resolve(consumerBaseDir, options.cacheDir)
     : defaultCacheRoot(resolvedSpec, options.baseDir);
+  const nodeModulesDir = await findNodeModulesDirectory(consumerBaseDir);
   const generate = options.generate ?? defaultGenerate;
   const checkAlive = options.isProcessAlive ?? isProcessAlive;
   const pruneGraceMs = options.pruneGraceMs ?? DEFAULT_PRUNE_GRACE_MS;
@@ -1094,8 +1356,13 @@ async function ensureGeneratedForInputs(
       resolvedSpec,
     );
     const outDir = path.join(cacheRoot, key);
+    assertUrlSafeFormatOverridePaths(
+      normalizedOptions.formatOverrides,
+      path.join(outDir, "schemas"),
+    );
 
     if (await exists(path.join(outDir, ".complete"))) {
+      await linkProjectDependencies(outDir, nodeModulesDir);
       const pin = await pinVerifiedCacheEntry(
         cacheRoot,
         scope,
@@ -1147,6 +1414,7 @@ async function ensureGeneratedForInputs(
       generate,
       checkAlive,
       normalizedOptions,
+      nodeModulesDir,
       pruneGraceMs,
       scope,
     );
@@ -1453,6 +1721,7 @@ export async function buildVirtualModuleWithDeps(
 ): Promise<VirtualModuleResult> {
   const resolvedEntry = path.resolve(specPath);
   const entry = await readSpecFile(resolvedEntry);
+  assertOpenApiYamlValid(entry);
   if (!documentLooksLikeOpenApi(entry.document)) {
     return {
       code: buildTextModule(entry.content),

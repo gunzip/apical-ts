@@ -256,6 +256,81 @@ describe("createProtocolHandler", () => {
     });
   });
 
+  it("uses an explicit baseDir before resolving tsconfig paths", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+
+    const opened = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          options: {
+            baseDir: "./packages/api",
+            cacheDir: "./.cache",
+            formatOverrides: { tax: "./schemas/TaxCode.ts" },
+          },
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(opened?.result).toEqual({});
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: { fileName: "/repo/petstore.yaml", projectHandle: "p1" },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenCalledWith("/repo/petstore.yaml", {
+      baseDir: "/repo/packages/api",
+      cacheDir: "/repo/packages/api/.cache",
+      formatOverrides: [
+        {
+          format: "tax",
+          import: {
+            kind: "path",
+            path: "/repo/packages/api/schemas/TaxCode.ts",
+          },
+          importName: "TaxCode",
+        },
+      ],
+    });
+  });
+
+  it("diagnoses invalid explicit baseDir and keeps the project base", async () => {
+    const handler = createProtocolHandler({
+      buildModule: async () => FACADE,
+    });
+    const opened = await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          options: { baseDir: " " },
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(opened?.result).toEqual({
+      optionDiagnostics: [
+        {
+          code: INVALID_OPTION_CODE,
+          messageText: expect.stringContaining("baseDir"),
+          path: ["baseDir"],
+        },
+      ],
+    });
+  });
+
   it("reports invalid tsconfig contentMappers options as optionDiagnostics", async () => {
     const buildModule = vi.fn(async () => FACADE);
     const handler = createProtocolHandler({ buildModule });

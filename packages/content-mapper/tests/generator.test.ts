@@ -1,6 +1,7 @@
 import {
   mkdir,
   mkdtemp,
+  realpath,
   readFile,
   readdir,
   rm,
@@ -8,6 +9,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +28,10 @@ import {
   type GenerateFn,
   type GenerateInput,
 } from "../src/generator.js";
-import { normalizeGeneratorOptions } from "../src/options.js";
+import {
+  normalizeGeneratorOptions,
+  OptionValidationError,
+} from "../src/options.js";
 import { moduleSpecifier } from "../src/spec.js";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "mini.yaml");
@@ -1010,6 +1015,17 @@ describe("ensureGenerated", () => {
     ).toBe(false);
   });
 
+  it("fails generation when the reader lease cannot be created", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    await writeFile(path.join(cacheDir, ".readers"), "not a directory", "utf8");
+
+    await expect(
+      ensureGenerated(spec, { cacheDir, generate: fakeGenerate() }),
+    ).rejects.toMatchObject({ code: "EEXIST" });
+  });
+
   it("regenerates when the revision is pruned while the caller waits for the cache lock", async () => {
     const directory = await tempDir();
     const cacheDir = await tempDir();
@@ -1065,6 +1081,26 @@ describe("ensureGenerated", () => {
     expect(Date.now() - started).toBeLessThan(900);
     await expect(stat(lockDir)).rejects.toThrow();
   });
+
+  it("keeps an aged prune lock while its recorded owner is alive", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(directory, "openapi: 3.0.4\n");
+    const lockDir = path.join(cacheDir, ".prune-lock");
+    await mkdir(lockDir);
+    await writeFile(
+      path.join(lockDir, "owner"),
+      JSON.stringify({ pid: process.pid }),
+      "utf8",
+    );
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    await utimes(lockDir, old, old);
+
+    await expect(
+      ensureGenerated(spec, { cacheDir, generate: fakeGenerate() }),
+    ).rejects.toThrow(/\.prune-lock[\s\S]*retry/);
+    await expect(stat(lockDir)).resolves.toBeTruthy();
+  }, 20_000);
 
   it("fails with a prune-lock error instead of returning an unpinned directory", async () => {
     const directory = await tempDir();
@@ -1156,6 +1192,117 @@ describe("ensureGenerated", () => {
     );
     expect(personSchema).toContain(".strict()");
     expect(personSchema).toContain("TaxCode");
+  });
+
+  it("resolves package-private format overrides from the consumer project", async () => {
+    const project = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = await specFile(project, "openapi: 3.0.4\npaths: {}\n");
+    const targetPath = path.join(project, "TaxCode.ts");
+    await writeFile(
+      path.join(project, "package.json"),
+      JSON.stringify({ imports: { "#tax/code": "./TaxCode.ts" } }),
+      "utf8",
+    );
+    await writeFile(targetPath, "export const TaxCode = {};\n", "utf8");
+
+    let generatedOptions: GenerateInput | undefined;
+    await ensureGenerated(specPath, {
+      baseDir: project,
+      cacheDir,
+      formatOverrides: [
+        {
+          format: "tax-code",
+          import: { kind: "module", specifier: "#tax/code" },
+          importName: "TaxCode",
+        },
+      ],
+      generate: async (options) => {
+        generatedOptions = options;
+        await fakeGenerate()(options);
+      },
+    });
+
+    expect(generatedOptions?.formatOverrides).toEqual([
+      {
+        format: "tax-code",
+        import: { kind: "path", path: await realpath(targetPath) },
+        importName: "TaxCode",
+      },
+    ]);
+  });
+
+  it("links project dependencies into an external generated cache", async () => {
+    const project = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = await specFile(project, "openapi: 3.0.4\n");
+    const projectModules = path.join(project, "node_modules");
+    const zodPackage = path.join(projectModules, "zod");
+    await mkdir(zodPackage, { recursive: true });
+    await writeFile(
+      path.join(zodPackage, "package.json"),
+      JSON.stringify({ main: "index.js" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(zodPackage, "index.js"),
+      "module.exports = {};\n",
+    );
+
+    const outDir = await ensureGenerated(specPath, {
+      baseDir: project,
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    expect(createRequire(path.join(outDir, "client.ts")).resolve("zod")).toBe(
+      await realpath(path.join(zodPackage, "index.js")),
+    );
+  });
+
+  it("validates override paths relative to the selected generated cache", async () => {
+    const directory = await tempDir();
+    const project = path.join(directory, "project#1");
+    const cacheDir = path.join(directory, "cache");
+    await mkdir(project, { recursive: true });
+    const specPath = await specFile(project, "openapi: 3.0.4\n");
+
+    await expect(
+      ensureGenerated(specPath, {
+        baseDir: project,
+        cacheDir,
+        formatOverrides: { tax: "./TaxCode.ts" },
+        generate: fakeGenerate(),
+      }),
+    ).rejects.toBeInstanceOf(OptionValidationError);
+  });
+
+  it("rejects percent escapes in the emitted override path", async () => {
+    const directory = await tempDir();
+    const project = path.join(directory, "project");
+    const cacheDir = path.join(directory, "cache");
+    await mkdir(project, { recursive: true });
+    const specPath = await specFile(project, "openapi: 3.0.4\n");
+
+    await expect(
+      ensureGenerated(specPath, {
+        baseDir: project,
+        cacheDir,
+        formatOverrides: { tax: "./Tax%20Code.ts" },
+        generate: fakeGenerate(),
+      }),
+    ).rejects.toThrow(/percent escape|%/);
+  });
+
+  it("reports YAML syntax errors instead of serving identifiable specs as text", async () => {
+    const directory = await tempDir();
+    const specPath = await specFile(directory, "openapi: 3.0.4\npaths: [\n");
+    const generate = vi.fn(fakeGenerate());
+
+    await expect(
+      buildVirtualModuleWithDeps(specPath, { generate }),
+    ).rejects.toThrow(/unexpected end|flow/i);
+    expect(generate).not.toHaveBeenCalled();
   });
 });
 

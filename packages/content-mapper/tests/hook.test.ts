@@ -79,6 +79,17 @@ describe("resolve", () => {
     expect(nextResolve).toHaveBeenCalledWith("./config.yaml", { parentURL });
   });
 
+  it("reports YAML syntax errors for an OpenAPI spec during resolution", async () => {
+    const specPath = path.join(cacheDir, "broken.yaml");
+    await writeFile(specPath, "openapi: 3.0.4\npaths: [\n", "utf8");
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    await expect(
+      resolve("./broken.yaml", { parentURL }, nextResolve),
+    ).rejects.toThrow(/unexpected end|flow/i);
+    expect(nextResolve).not.toHaveBeenCalled();
+  });
+
   it("leaves missing YAML files to the default resolver", async () => {
     const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
 

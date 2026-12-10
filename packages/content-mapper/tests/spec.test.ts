@@ -134,6 +134,14 @@ describe("parseYamlDocument", () => {
     expect(parseYamlDocument("count: [1, 2\n")).toBeUndefined();
     expect(parseYamlDocument("---\nfoo: 1\n---\nbar: 2\n")).toBeUndefined();
   });
+
+  it("preserves parser failures for identifiable OpenAPI files", async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, "broken.yaml");
+    await writeFile(file, "openapi: 3.0.4\npaths: [\n", "utf8");
+
+    await expect(isOpenApiFile(file)).rejects.toThrow(/unexpected end|flow/i);
+  });
 });
 
 describe("documentLooksLikeOpenApi", () => {

@@ -2,6 +2,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  assertUrlSafeFormatOverridePaths,
   normalizeGeneratorOptions,
   OptionValidationError,
 } from "../src/options.js";
@@ -109,7 +110,7 @@ describe("normalizeGeneratorOptions", () => {
     expect(fromArray.formatOverrides[0]!.importName).toBe("ClassOverride");
   });
 
-  it("rejects path overrides that Node would read as URL syntax", () => {
+  it("validates URL-unsafe characters in the generated-relative override path", () => {
     const catchError = (fn: () => unknown): unknown => {
       try {
         fn();
@@ -119,10 +120,15 @@ describe("normalizeGeneratorOptions", () => {
       return undefined;
     };
 
+    const schemaDir = "/tmp/cache/hash/schemas";
+    const hashOverrides = normalizeGeneratorOptions(
+      { formatOverrides: { TaxCode: "./src/Tax#Code.ts#TaxCode" } },
+      "/app",
+    );
     const hashError = catchError(() =>
-      normalizeGeneratorOptions(
-        { formatOverrides: { TaxCode: "./src/Tax#Code.ts#TaxCode" } },
-        "/app",
+      assertUrlSafeFormatOverridePaths(
+        hashOverrides.formatOverrides,
+        schemaDir,
       ),
     );
     expect(hashError).toBeInstanceOf(OptionValidationError);
@@ -135,10 +141,14 @@ describe("normalizeGeneratorOptions", () => {
       "TaxCode",
     ]);
 
+    const queryOverrides = normalizeGeneratorOptions(
+      { formatOverrides: { TaxCode: "./src/TaxCode.ts?v=1#TaxCode" } },
+      "/app",
+    );
     const queryError = catchError(() =>
-      normalizeGeneratorOptions(
-        { formatOverrides: { TaxCode: "./src/TaxCode.ts?v=1#TaxCode" } },
-        "/app",
+      assertUrlSafeFormatOverridePaths(
+        queryOverrides.formatOverrides,
+        schemaDir,
       ),
     );
     expect(queryError).toBeInstanceOf(OptionValidationError);
@@ -146,10 +156,29 @@ describe("normalizeGeneratorOptions", () => {
       /TaxCode\.ts\?v=1/,
     );
 
+    const percentOverrides = normalizeGeneratorOptions(
+      { formatOverrides: { TaxCode: "./src/Tax%20Code.ts#TaxCode" } },
+      "/app",
+    );
+    const percentError = catchError(() =>
+      assertUrlSafeFormatOverridePaths(
+        percentOverrides.formatOverrides,
+        schemaDir,
+      ),
+    );
+    expect(percentError).toBeInstanceOf(OptionValidationError);
+    expect((percentError as OptionValidationError).message).toMatch(
+      /percent escape|%/,
+    );
+
+    const controlOverrides = normalizeGeneratorOptions(
+      { formatOverrides: { TaxCode: "./src/Tax\u0000Code.ts#TaxCode" } },
+      "/app",
+    );
     const controlError = catchError(() =>
-      normalizeGeneratorOptions(
-        { formatOverrides: { TaxCode: "./src/Tax\u0000Code.ts#TaxCode" } },
-        "/app",
+      assertUrlSafeFormatOverridePaths(
+        controlOverrides.formatOverrides,
+        schemaDir,
       ),
     );
     expect(controlError).toBeInstanceOf(OptionValidationError);
