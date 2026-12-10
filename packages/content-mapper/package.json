@@ -1,0 +1,94 @@
+{
+  "name": "@apical-ts/content-mapper",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Import OpenAPI specifications directly from TypeScript and use the apical-ts client without a separate code-generation step.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./hook": {
+      "types": "./dist/hook.d.ts",
+      "default": "./dist/hook.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
+    "./register": {
+      "types": "./dist/register.d.ts",
+      "default": "./dist/register.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "typescript": {
+    "contentMapper": {
+      "exec": [
+        "node",
+        "./dist/mapper.js"
+      ]
+    }
+  },
+  "homepage": "https://gunzip.github.io/apical-ts/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gunzip/apical-ts.git"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck:code": "tsc --noEmit",
+    "typecheck:tests": "tsc --noEmit -p tsconfig.tests.json",
+    "typecheck": "pnpm typecheck:code && pnpm typecheck:tests",
+    "prepublishOnly": "pnpm build",
+    "test": "vitest run",
+    "test:coverage": "vitest --coverage"
+  },
+  "keywords": [
+    "openapi",
+    "typescript",
+    "content-mapper",
+    "zod",
+    "client",
+    "types",
+    "codegen"
+  ],
+  "author": "gunzip",
+  "license": "MIT",
+  "dependencies": {
+    "@apical-ts/craft": "workspace:^",
+    "js-yaml": "^4.3.2"
+  },
+  "peerDependencies": {
+    "@standard-schema/spec": "^1.0.0",
+    "typescript": ">=7.1.1-rc",
+    "zod": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@apical-ts/core-utils": "workspace:^",
+    "@tsconfig/node24": "catalog:",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@12.3.4"
+}

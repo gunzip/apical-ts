@@ -37,3 +37,5 @@ core
 
 examples/hono/handlers/
 
+# Cache written next to OpenAPI specs by @apical-ts/content-mapper
+.apical

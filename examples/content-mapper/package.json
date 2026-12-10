@@ -1,0 +1,27 @@
+{
+  "name": "@apical-ts/example-content-mapper",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Import an OpenAPI spec straight from TypeScript with @apical-ts/content-mapper.",
+  "type": "module",
+  "scripts": {
+    "mapper": "pnpm --filter @apical-ts/content-mapper... build",
+    "check": "pnpm mapper && tsc --noEmit --runExternalCode",
+    "typecheck:code": "tsc --noEmit --runExternalCode",
+    "demo": "pnpm mapper && node --import @apical-ts/content-mapper/register ./src/runtime.ts",
+    "bundle": "pnpm mapper && node ./scripts/bundle.mjs",
+    "bundle:vite": "pnpm mapper && vite build",
+    "test": "node --import @apical-ts/content-mapper/register ./src/runtime.ts && node ./scripts/bundle.mjs && vite build",
+    "clean": "rm -rf .apical dist-vite"
+  },
+  "dependencies": {
+    "@standard-schema/spec": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@apical-ts/content-mapper": "workspace:*",
+    "esbuild": "^0.28.2",
+    "typescript": "7.1.1-rc",
+    "vite": "catalog:"
+  }
+}

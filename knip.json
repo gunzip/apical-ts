@@ -31,6 +31,12 @@
     },
     "packages/core-utils": {
       "entry": ["tests/**/*.test.ts"]
+    },
+    "packages/content-mapper": {
+      "entry": ["src/mapper.ts", "tests/**/*.test.ts"]
+    },
+    "examples/content-mapper": {
+      "entry": ["src/**/*.ts"]
     }
   }
 }
