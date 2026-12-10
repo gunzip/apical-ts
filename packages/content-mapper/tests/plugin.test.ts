@@ -505,6 +505,27 @@ describe("apicalOasRollup (vite, rollup)", () => {
     }
   });
 
+  it("forwards include flags for namespaces in both plugins", async () => {
+    const esbuildPlugin = setupEsbuild({
+      includeRoutes: true,
+      includeServer: true,
+    });
+    const esbuildResult = (await esbuildPlugin.load!({
+      namespace: "apical-oas",
+      path: FIXTURE,
+    })) as LoadResult;
+    expect(esbuildResult.contents).toContain("export * as routes from ");
+    expect(esbuildResult.contents).toContain("export * as server from ");
+
+    const rollupPlugin = apicalOasRollup({
+      includeRoutes: true,
+      includeServer: true,
+    });
+    const rollupLoaded = await rollupPlugin.load.call({}, FIXTURE);
+    expect(rollupLoaded!.code).toContain("export * as routes from ");
+    expect(rollupLoaded!.code).toContain("export * as server from ");
+  });
+
   it("forwards extraProps and formatOverrides with baseDir in both plugins", async () => {
     const esbuildCache = await mkdtemp(path.join(tmpdir(), "cm-esbuild-opt-"));
     const rollupCache = await mkdtemp(path.join(tmpdir(), "cm-rollup-opt-"));

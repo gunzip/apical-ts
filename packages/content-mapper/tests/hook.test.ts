@@ -252,6 +252,15 @@ describe("load", () => {
     ).toContain(".strict()");
   });
 
+  it("forwards include flags configured via initialize", async () => {
+    initialize({ includeRoutes: true, includeServer: true });
+
+    const result = await load(pathToFileURL(FIXTURE).href, undefined, nextLoad);
+
+    expect(result.source as string).toContain("export * as routes from ");
+    expect(result.source as string).toContain("export * as server from ");
+  });
+
   it("rejects path overrides that Node would read as URL syntax", async () => {
     initialize({ formatOverrides: { TaxCode: "./src/Tax#Code.ts#TaxCode" } });
 

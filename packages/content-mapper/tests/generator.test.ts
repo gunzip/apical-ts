@@ -1886,6 +1886,52 @@ describe("buildFacade", () => {
     }
   });
 
+  it("exposes the real route and server modules under namespaces when the flags request them", async () => {
+    const directory = await tempDir();
+    const facade = await buildVirtualModule(FIXTURE, {
+      cacheDir: directory,
+      includeRoutes: true,
+      includeServer: true,
+    });
+
+    expect(facade).toContain("export * as routes from ");
+    expect(facade).toContain("export * as server from ");
+
+    const imported = [...facade.matchAll(/from "([^"]+)"/g)].map(
+      (match) => match[1]!,
+    );
+    expect(imported).toHaveLength(5);
+    for (const specifier of imported) {
+      const target = path.resolve(path.dirname(FIXTURE), specifier);
+      await expect(stat(target)).resolves.toBeTruthy();
+    }
+
+    const routeSpecifier = imported.find((specifier) =>
+      specifier.endsWith("routes/index.ts"),
+    );
+    const serverSpecifier = imported.find((specifier) =>
+      specifier.endsWith("server/index.ts"),
+    );
+    expect(routeSpecifier).toBeTruthy();
+    expect(serverSpecifier).toBeTruthy();
+
+    const routesIndex = await readFile(
+      path.resolve(path.dirname(FIXTURE), routeSpecifier!),
+      "utf8",
+    );
+    expect(routesIndex).toContain("getThingClientRoute");
+    expect(routesIndex).toContain("getThingServerRoute");
+    expect(routesIndex).toContain("export const routes");
+
+    const serverIndex = await readFile(
+      path.resolve(path.dirname(FIXTURE), serverSpecifier!),
+      "utf8",
+    );
+    expect(serverIndex).toContain("getThingWrapper");
+    expect(serverIndex).toContain("getThingHandler");
+    expect(serverIndex).toContain("export const routes");
+  });
+
   it("re-exports generated server and route modules through namespaces when the flags request them", async () => {
     const directory = await tempDir();
     const spec = await specFile(directory, "openapi: 3.0.4\npaths: {}\n");
