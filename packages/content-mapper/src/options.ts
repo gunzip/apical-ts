@@ -58,6 +58,8 @@ function isFilePathSource(source: string): boolean {
   return (
     source.startsWith("./") ||
     source.startsWith("../") ||
+    source.startsWith(".\\") ||
+    source.startsWith("..\\") ||
     path.isAbsolute(source)
   );
 }
@@ -76,7 +78,7 @@ function isFilePathSource(source: string): boolean {
 function inferImportName(importTarget: string): string {
   const exportSeparator = importTarget.lastIndexOf("#");
   const withoutExport =
-    exportSeparator > -1 && exportSeparator < importTarget.length - 1
+    exportSeparator > 0 && exportSeparator < importTarget.length - 1
       ? importTarget.slice(0, exportSeparator)
       : importTarget;
   const baseName = path.basename(withoutExport);
@@ -150,7 +152,7 @@ function parseOverrideMapping(
   }
 
   const exportSeparator = trimmedMapping.lastIndexOf("#");
-  const hasExport = exportSeparator > -1;
+  const hasExport = exportSeparator > 0;
   const explicitExport = hasExport
     ? trimmedMapping.slice(exportSeparator + 1).trim()
     : undefined;

@@ -110,6 +110,47 @@ describe("normalizeGeneratorOptions", () => {
     expect(fromArray.formatOverrides[0]!.importName).toBe("ClassOverride");
   });
 
+  it("supports Node #subpath imports with or without an explicit #export and Windows relative paths", () => {
+    const normalized = normalizeGeneratorOptions(
+      {
+        formatOverrides: {
+          "tax-code": "#tax-code",
+          "vat-id": "#schemas/vat-id",
+          iban: "#schemas/iban#CustomIban",
+          "win-rel": ".\\TaxCode.ts",
+        },
+      },
+      "/app",
+    );
+
+    expect(normalized.formatOverrides).toEqual([
+      {
+        format: "iban",
+        import: { kind: "module", specifier: "#schemas/iban" },
+        importName: "CustomIban",
+      },
+      {
+        format: "tax-code",
+        import: { kind: "module", specifier: "#tax-code" },
+        importName: "TaxCode",
+      },
+      {
+        format: "vat-id",
+        import: { kind: "module", specifier: "#schemas/vat-id" },
+        importName: "VatId",
+      },
+      {
+        format: "win-rel",
+        import: { kind: "path", path: path.resolve("/app", ".\\TaxCode.ts") },
+        importName: "TaxCode",
+      },
+    ]);
+
+    expect(() =>
+      normalizeGeneratorOptions({ formatOverrides: { empty: "#" } }),
+    ).toThrow(OptionValidationError);
+  });
+
   it("validates URL-unsafe characters in the generated-relative override path", () => {
     const catchError = (fn: () => unknown): unknown => {
       try {

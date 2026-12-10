@@ -185,6 +185,25 @@ describe("parseYamlDocument", () => {
 
     await expect(isOpenApiFile(config)).resolves.toBe(false);
   });
+
+  it("throws parse errors for malformed JSON-in-YAML specs where openapi/swagger is not the first key", async () => {
+    const dir = await tempDir();
+    const reorderedOpenApi = path.join(dir, "reordered-openapi.yaml");
+    await writeFile(
+      reorderedOpenApi,
+      '{"info":{"title":"API"},"openapi":"3.0.4","paths":[',
+      "utf8",
+    );
+    await expect(isOpenApiFile(reorderedOpenApi)).rejects.toThrow();
+
+    const reorderedSwagger = path.join(dir, "reordered-swagger.yaml");
+    await writeFile(
+      reorderedSwagger,
+      '{\n  "info": {"title": "API"},\n  "swagger": 2.0,\n  "paths": [\n',
+      "utf8",
+    );
+    await expect(isOpenApiFile(reorderedSwagger)).rejects.toThrow();
+  });
 });
 
 describe("documentLooksLikeOpenApi", () => {

@@ -233,10 +233,12 @@ export default defineConfig({ plugins: [apicalOasRollup()] });
 
 **Rollup**:
 
-`apicalOasRollup()` serves TypeScript: the facade re-exports the generated
-`<cacheDir>/<hash>/**/*.ts` files, which contain interfaces and type-only
-imports. Rollup has no TypeScript transform of its own, so a standalone Rollup
-build needs a transform plugin whose `include` also matches the spec ids.
+The facade returned by `apicalOasRollup()` is plain ES module re-exports
+(`export * from ...`), while the generated `<cacheDir>/<hash>/**/*.ts` files it
+imports contain TypeScript interfaces and type-only imports. Rollup has no
+TypeScript transform of its own, so a standalone Rollup build needs a transform
+plugin covering those generated `.ts` files (as well as the `.yaml` spec ids if
+another plugin expects TypeScript syntax there).
 
 ```js
 // rollup.config.js
@@ -250,8 +252,7 @@ export default {
     apicalOasRollup(),
     esbuild({
       include: ["src/**/*.ts", "**/*.yaml", "**/.apical/**/*.ts"],
-      // The spec id still ends in .yaml, so esbuild needs to be told
-      // to parse it as TypeScript.
+      // Keep `.yaml` mapped to `ts` if esbuild also processes spec ids.
       loaders: { ".yaml": "ts" },
     }),
   ],
@@ -259,9 +260,9 @@ export default {
 ```
 
 `@rollup/plugin-typescript` is not a substitute: it compiles files it reads from
-disk in its own `load` hook, so it never sees code another plugin serves.
+disk in its own `load` hook, so it never sees the virtual facade module.
 `vite build` needs no extra configuration, because Vite transforms the
-TypeScript the plugin serves.
+TypeScript files automatically.
 
 **Vitest**:
 
@@ -313,6 +314,10 @@ it is the same price whether the client was generated ahead of time or not.
 - `tsc --watch` watches the entry spec only (TypeScript's content-mapper
   protocol has no dependency list yet). esbuild, Rollup and Vite watch mode
   watch local `$ref` targets as well.
+- Reader leases stay active for the lifetime of the process that loaded a
+  revision, so during a long-lived `tsc --watch`, editor language service, or
+  `vite dev` session, superseded cache revisions created in that session are
+  kept until the process restarts and a later generation runs.
 - Remote documents are not supported, neither as the imported module
   (`import { x } from "https://example.com/openapi.yaml"`, which TypeScript
   rejects before any mapper runs) nor as an `http(s)` `$ref` inside the spec,

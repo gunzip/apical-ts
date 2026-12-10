@@ -1,4 +1,5 @@
-import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
 import type { GeneratorOptions } from "./options.js";
@@ -62,7 +63,9 @@ export async function resolve(
   ) {
     let resolved: URL;
     try {
-      resolved = new URL(specifier, context.parentURL);
+      resolved = path.isAbsolute(specifier)
+        ? pathToFileURL(specifier)
+        : new URL(specifier, context.parentURL);
     } catch {
       return nextResolve(specifier, context);
     }

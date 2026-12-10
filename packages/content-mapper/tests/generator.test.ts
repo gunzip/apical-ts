@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -15,15 +15,15 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { isProcessAlive } from "../src/cache-lock.js";
+import { buildFacade } from "../src/facade.js";
 import {
-  buildFacade,
   buildVirtualModule,
   buildVirtualModuleWithDeps,
   cacheKey,
   craftVersion,
   defaultCacheRoot,
   ensureGenerated,
-  isProcessAlive,
   resolveCraftEntry,
   withStdoutSuppressed,
   type GenerateFn,
@@ -51,15 +51,68 @@ async function specFile(directory: string, content: string): Promise<string> {
   return target;
 }
 
+function findExternalNodeModulesForTest(
+  cacheDir: string,
+  baseDir: string = process.cwd(),
+): string | undefined {
+  let directory = path.resolve(baseDir);
+  let fallback: string | undefined;
+  let nodeModulesDir: string | undefined;
+  for (;;) {
+    const candidate = path.join(directory, "node_modules");
+    try {
+      if (statSync(candidate).isDirectory()) {
+        fallback ??= candidate;
+        if (existsSync(path.join(candidate, "zod"))) {
+          nodeModulesDir = candidate;
+          break;
+        }
+      }
+    } catch {
+      // Continue walking toward the filesystem root.
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) {
+      nodeModulesDir = fallback;
+      break;
+    }
+    directory = parent;
+  }
+  if (!nodeModulesDir) {
+    return undefined;
+  }
+  const projectRoot = path.dirname(nodeModulesDir);
+  const resolvedCacheRoot = path.resolve(cacheDir);
+  const relative = path.relative(projectRoot, resolvedCacheRoot);
+  if (
+    resolvedCacheRoot === projectRoot ||
+    (relative !== "" &&
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  ) {
+    return undefined;
+  }
+  return path.resolve(nodeModulesDir);
+}
+
 /** Cache directory `ensureGenerated` uses for `specPath` with default options. */
 function cacheDirFor(
   cacheDir: string,
   specPath: string,
   content = "openapi: 3.0.4\n",
+  baseDir: string = process.cwd(),
 ): string {
   return path.join(
     cacheDir,
-    cacheKey(content, craftVersion(), [], undefined, path.resolve(specPath)),
+    cacheKey(
+      content,
+      craftVersion(),
+      [],
+      undefined,
+      path.resolve(specPath),
+      findExternalNodeModulesForTest(cacheDir, baseDir),
+    ),
   );
 }
 
@@ -209,6 +262,29 @@ describe("cacheKey", () => {
     expect(strict).not.toBe(loose);
     expect(overridesA).toBe(overridesB);
     expect(overridesA).not.toBe(stripDefault);
+  });
+
+  it("changes with the linked node_modules directory for external caches", () => {
+    const a = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      undefined,
+      "/specs/api.yaml",
+      "/app-a/node_modules",
+    );
+    const b = cacheKey(
+      "a",
+      "1.0.0",
+      [],
+      undefined,
+      "/specs/api.yaml",
+      "/app-b/node_modules",
+    );
+    const local = cacheKey("a", "1.0.0", [], undefined, "/specs/api.yaml");
+
+    expect(a).not.toBe(b);
+    expect(a).not.toBe(local);
   });
 });
 
@@ -1359,6 +1435,103 @@ describe("ensureGenerated", () => {
     await expect(exists(reclaimDir)).resolves.toBe(false);
   });
 
+  it("releases .prune-lock without blocking on a held .prune-lock-reclaim", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = await specFile(directory, "openapi: 3.0.4\n");
+    const reclaimDir = path.join(cacheDir, ".prune-lock-reclaim");
+    await mkdir(reclaimDir, { recursive: true });
+    await writeFile(
+      path.join(reclaimDir, "owner"),
+      JSON.stringify({ at: Date.now(), pid: process.pid, token: "other" }),
+      "utf8",
+    );
+    const staleReleasing = path.join(
+      cacheDir,
+      ".prune-lock.releasing-999999-1-deadbeef",
+    );
+    await mkdir(staleReleasing, { recursive: true });
+
+    const started = Date.now();
+    const outDir = await ensureGenerated(specPath, {
+      cacheDir,
+      generate: fakeGenerate(),
+      isProcessAlive: (pid) => pid === process.pid,
+    });
+
+    expect(Date.now() - started).toBeLessThan(900);
+    await expect(stat(outDir)).resolves.toBeTruthy();
+    await expect(exists(path.join(cacheDir, ".prune-lock"))).resolves.toBe(
+      false,
+    );
+    await expect(exists(staleReleasing)).resolves.toBe(false);
+    await expect(exists(reclaimDir)).resolves.toBe(true);
+  });
+
+  it("isolates external caches per consumer node_modules to avoid symlink races", async () => {
+    const root = await tempDir();
+    const cacheDir = await tempDir();
+    const projectA = path.join(root, "app-a");
+    const projectB = path.join(root, "app-b");
+    for (const [project, tag] of [
+      [projectA, "zod-a"],
+      [projectB, "zod-b"],
+    ] as const) {
+      const zodDir = path.join(project, "node_modules", "zod");
+      await mkdir(zodDir, { recursive: true });
+      await writeFile(
+        path.join(zodDir, "package.json"),
+        JSON.stringify({ main: "index.js" }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(zodDir, "index.js"),
+        `module.exports = ${JSON.stringify(tag)};\n`,
+        "utf8",
+      );
+    }
+
+    const specDir = path.join(root, "specs");
+    await mkdir(specDir, { recursive: true });
+    const specPath = await specFile(specDir, "openapi: 3.0.4\n");
+
+    const [outA, outB] = await Promise.all([
+      ensureGenerated(specPath, {
+        baseDir: projectA,
+        cacheDir,
+        generate: fakeGenerate(),
+        pruneGraceMs: 0,
+      }),
+      ensureGenerated(specPath, {
+        baseDir: projectB,
+        cacheDir,
+        generate: fakeGenerate(),
+        pruneGraceMs: 0,
+      }),
+    ]);
+
+    expect(outA).not.toBe(outB);
+    expect(createRequire(path.join(outA, "client.ts")).resolve("zod")).toBe(
+      await realpath(path.join(projectA, "node_modules", "zod", "index.js")),
+    );
+    expect(createRequire(path.join(outB, "client.ts")).resolve("zod")).toBe(
+      await realpath(path.join(projectB, "node_modules", "zod", "index.js")),
+    );
+
+    // Pruning revisions for projectB must not delete projectA's revision.
+    await writeFile(specPath, "openapi: 3.0.4\n# v2\n", "utf8");
+    const outB2 = await ensureGenerated(specPath, {
+      baseDir: projectB,
+      cacheDir,
+      generate: fakeGenerate(),
+      isProcessAlive: () => false,
+      pruneGraceMs: 0,
+    });
+    expect(outB2).not.toBe(outB);
+    await expect(stat(outB)).rejects.toThrow();
+    await expect(stat(outA)).resolves.toBeTruthy();
+  });
+
   it("does not recreate an incomplete directory if a warm entry is pruned before pinning", async () => {
     const project = await tempDir();
     const cacheDir = await tempDir();
@@ -1535,6 +1708,31 @@ describe("buildFacade", () => {
 
     expect(facade).toContain("export * as runtimeModule from ");
     expect(facade).not.toContain("export * as runtime from ");
+  });
+
+  it("preserves string and template literals with comment markers when detecting export collisions", async () => {
+    const outDir = await tempDir();
+    const specPath = "/app/specs/petstore.yaml";
+    await writeTree(outDir, {
+      "client/index.ts":
+        "export interface GlobalConfig {}\nexport interface FakeExport {}\n",
+      "schemas/index.ts": "export const Thing = 1;\n",
+      "client/runtime.ts": [
+        "// leading comment",
+        "/* block comment: export interface OnlyInComment {} */",
+        'const accept = "*/*";',
+        'const escaped = "escaped \\" /* still string */ \\\\";',
+        "const templ = `template /* literal */`;",
+        "export/*inline*/interface GlobalConfig {}",
+        'const closing = "*/";',
+        "export const globalConfig = {};",
+        "// trailing comment without newline",
+      ].join("\n"),
+    });
+
+    const facade = await buildFacade(specPath, outDir);
+
+    expect(facade).toContain("export * as runtime from ");
   });
 
   it("escapes an output directory containing quotes into a valid string literal", async () => {

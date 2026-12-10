@@ -177,7 +177,9 @@ function parseYamlDocumentWithError(content: string): ParsedYamlDocument {
 
 const OPENAPI_YAML_HEADER_PATTERN =
   /^(?:"openapi"|'openapi'|openapi|"swagger"|'swagger'|swagger)\s*:/m;
-const OPENAPI_JSON_HEADER_PATTERN = /^\s*\{\s*"(?:openapi|swagger)"\s*:/;
+const OPENAPI_JSON_START_PATTERN = /^\s*\{/;
+const OPENAPI_JSON_FIELD_PATTERN =
+  /[{,\s]"(?:openapi|swagger)"\s*:\s*"?\d+\.\d+/;
 
 /** Re-throws YAML syntax diagnostics for documents that identify as OpenAPI. */
 export function assertOpenApiYamlValid(spec: ParsedSpecFile): void {
@@ -187,7 +189,8 @@ export function assertOpenApiYamlValid(spec: ParsedSpecFile): void {
   const withoutBom = spec.content.replace(/^\uFEFF/, "");
   if (
     OPENAPI_YAML_HEADER_PATTERN.test(withoutBom) ||
-    OPENAPI_JSON_HEADER_PATTERN.test(withoutBom)
+    (OPENAPI_JSON_START_PATTERN.test(withoutBom) &&
+      OPENAPI_JSON_FIELD_PATTERN.test(withoutBom))
   ) {
     throw spec.parseError;
   }

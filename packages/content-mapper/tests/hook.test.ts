@@ -157,6 +157,27 @@ describe("resolve", () => {
     expect(subpathResult.url).toBe("resolved:#specs/mini.yaml");
     expect(nextResolve).toHaveBeenCalledWith("#specs/mini.yaml", { parentURL });
   });
+
+  it("resolves an absolute OpenAPI spec path via pathToFileURL", async () => {
+    const hashDir = path.join(cacheDir, "dir#1");
+    await mkdir(hashDir, { recursive: true });
+    const specPath = path.join(hashDir, "mini.yaml");
+    await writeFile(
+      specPath,
+      "openapi: 3.0.4\ninfo:\n  title: Abs\n  version: 1.0.0\npaths: {}\n",
+      "utf8",
+    );
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    const result = await resolve(specPath, { parentURL }, nextResolve);
+
+    expect(result).toEqual({
+      format: "module",
+      shortCircuit: true,
+      url: pathToFileURL(specPath).href,
+    });
+    expect(nextResolve).not.toHaveBeenCalled();
+  });
 });
 
 describe("load", () => {
