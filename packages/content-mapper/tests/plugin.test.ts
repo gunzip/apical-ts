@@ -149,6 +149,25 @@ describe("apicalOas (esbuild)", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("leaves bare package specifiers to esbuild even when a matching local file exists", async () => {
+    const plugin = setupEsbuild();
+    const shadowedDir = path.join(cacheDir, "acme");
+    await mkdir(shadowedDir, { recursive: true });
+    await writeFile(
+      path.join(shadowedDir, "mini.yaml"),
+      "openapi: 3.0.4\ninfo:\n  title: Shadow\n  version: 1.0.0\npaths: {}\n",
+      "utf8",
+    );
+
+    await expect(
+      plugin.resolve!({
+        importer: path.join(cacheDir, "main.ts"),
+        path: "acme/mini.yaml",
+        resolveDir: cacheDir,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("ignores ?raw/?url requests even though esbuild reports the suffix separately from the path", async () => {
     const plugin = setupEsbuild();
     const specPath = path.join(cacheDir, "petstore.yaml");
@@ -325,6 +344,21 @@ describe("apicalOasRollup (vite, rollup)", () => {
     ).resolves.toBeNull();
     await expect(
       plugin.resolveId("./main.ts", "/app/src/main.ts"),
+    ).resolves.toBeNull();
+  });
+
+  it("leaves bare package specifiers to Vite/Rollup even when a matching local file exists", async () => {
+    const plugin = apicalOasRollup();
+    const shadowedDir = path.join(cacheDir, "acme");
+    await mkdir(shadowedDir, { recursive: true });
+    await writeFile(
+      path.join(shadowedDir, "mini.yaml"),
+      "openapi: 3.0.4\ninfo:\n  title: Shadow\n  version: 1.0.0\npaths: {}\n",
+      "utf8",
+    );
+
+    await expect(
+      plugin.resolveId("acme/mini.yaml", path.join(cacheDir, "main.ts")),
     ).resolves.toBeNull();
   });
 

@@ -293,11 +293,15 @@ async function findNodeModulesDirectory(
   baseDir: string,
 ): Promise<string | undefined> {
   let directory = path.resolve(baseDir);
+  let fallback: string | undefined;
   for (;;) {
     const candidate = path.join(directory, "node_modules");
     try {
       if ((await stat(candidate)).isDirectory()) {
-        return candidate;
+        fallback ??= candidate;
+        if (await exists(path.join(candidate, "zod"))) {
+          return candidate;
+        }
       }
     } catch {
       // Continue walking toward the filesystem root.
@@ -305,7 +309,7 @@ async function findNodeModulesDirectory(
 
     const parent = path.dirname(directory);
     if (parent === directory) {
-      return undefined;
+      return fallback;
     }
     directory = parent;
   }
@@ -316,6 +320,18 @@ async function linkProjectDependencies(
   nodeModulesDir: string | undefined,
 ): Promise<void> {
   if (!nodeModulesDir) {
+    return;
+  }
+
+  // Node and TypeScript walk ancestor directories on their own, so a local
+  // cache under the project root needs no symlink (and adding one creates a
+  // cycle into the parent node_modules).
+  const projectRoot = path.dirname(nodeModulesDir);
+  const resolvedOut = path.resolve(outputDir);
+  if (
+    resolvedOut === projectRoot ||
+    isInsideDirectory(projectRoot, resolvedOut)
+  ) {
     return;
   }
 
@@ -557,6 +573,13 @@ async function removeStaleStaging(
         path.join(cacheRoot, entry),
         checkAlive,
       );
+      continue;
+    }
+    if (entry === PRUNE_LOCK_RECLAIM_DIR) {
+      const reclaimDir = path.join(cacheRoot, entry);
+      if (await isPruneLockStale(reclaimDir, checkAlive)) {
+        await rm(reclaimDir, { recursive: true, force: true });
+      }
       continue;
     }
     if (HASH_RECOVER_LOCK_PATTERN.test(entry)) {
@@ -1180,10 +1203,13 @@ async function pinAndPrune(
     );
     return "pinned";
   } finally {
-    await release();
-    await Promise.all(
-      prunedAside.map((entry) => rm(entry, { recursive: true, force: true })),
-    );
+    try {
+      await release();
+    } finally {
+      await Promise.all(
+        prunedAside.map((entry) => rm(entry, { recursive: true, force: true })),
+      );
+    }
   }
 }
 
@@ -1217,6 +1243,7 @@ async function generateAndPublish(
     // return only if it is still there under the lock.
     const pin = await pinVerifiedCacheEntry(cacheRoot, scope, key, checkAlive);
     if (pin === "pinned") {
+      await linkProjectDependencies(outDir, nodeModulesDir);
       return { inputs, published: true };
     }
     if (pin === "lock-busy") {
@@ -1362,7 +1389,6 @@ async function ensureGeneratedForInputs(
     );
 
     if (await exists(path.join(outDir, ".complete"))) {
-      await linkProjectDependencies(outDir, nodeModulesDir);
       const pin = await pinVerifiedCacheEntry(
         cacheRoot,
         scope,
@@ -1370,6 +1396,7 @@ async function ensureGeneratedForInputs(
         checkAlive,
       );
       if (pin === "pinned") {
+        await linkProjectDependencies(outDir, nodeModulesDir);
         return {
           outDir,
           entryContent: inputs.entryContent,
@@ -1563,9 +1590,13 @@ function facadeSpecifier(
   const specifier = moduleSpecifier(specPath, target, { url: urlSpecifiers });
   // Only the emitted value matters: an ancestor directory holding `#` or `?`
   // never appears in the relative specifier. `moduleSpecifier` already
-  // percent-encodes, and returns a `file:` URL for cross-drive Windows targets,
-  // so the literal-path check applies to plain relative paths only.
-  if (!urlSpecifiers && !specifier.startsWith("file:")) {
+  // percent-encodes, and returns a `file:` URL for cross-drive Windows targets.
+  if (!urlSpecifiers) {
+    if (specifier.startsWith("file:")) {
+      throw new Error(
+        `Cannot emit a module specifier for ${target}: cross-drive path produced "${specifier}", which TypeScript and bundlers do not resolve. Place cacheDir on the same drive as ${specPath}, or enable urlSpecifiers when the resolver treats specifiers as URLs.`,
+      );
+    }
     if (
       URL_SPECIAL_CHARACTER_PATTERN.test(specifier) ||
       CONTROL_CHARACTER_PATTERN.test(specifier)
@@ -1732,7 +1763,7 @@ export async function buildVirtualModuleWithDeps(
 
   const inputs = await collectSpecInputs(
     resolvedEntry,
-    Buffer.from(entry.content),
+    entry.bytes,
     entry.document,
   );
   // Watch data comes from the snapshot the published revision was verified

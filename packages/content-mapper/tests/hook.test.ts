@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -129,6 +129,33 @@ describe("resolve", () => {
       "https://example.com/petstore.yaml",
       { parentURL },
     );
+  });
+
+  it("delegates bare package specifiers and subpath imports even when a local file has the same path", async () => {
+    const shadowedDir = path.join(cacheDir, "acme");
+    await mkdir(shadowedDir, { recursive: true });
+    await writeFile(
+      path.join(shadowedDir, "mini.yaml"),
+      "openapi: 3.0.4\ninfo:\n  title: Shadow\n  version: 1.0.0\npaths: {}\n",
+      "utf8",
+    );
+    const parentURL = pathToFileURL(path.join(cacheDir, "main.ts")).href;
+
+    const bareResult = await resolve(
+      "acme/mini.yaml",
+      { parentURL },
+      nextResolve,
+    );
+    expect(bareResult.url).toBe("resolved:acme/mini.yaml");
+    expect(nextResolve).toHaveBeenCalledWith("acme/mini.yaml", { parentURL });
+
+    const subpathResult = await resolve(
+      "#specs/mini.yaml",
+      { parentURL },
+      nextResolve,
+    );
+    expect(subpathResult.url).toBe("resolved:#specs/mini.yaml");
+    expect(nextResolve).toHaveBeenCalledWith("#specs/mini.yaml", { parentURL });
   });
 });
 

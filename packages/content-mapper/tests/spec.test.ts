@@ -4,9 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  assertOpenApiYamlValid,
   documentLooksLikeOpenApi,
   isOpenApiDocument,
   isOpenApiFile,
+  isRelativeOrAbsolutePath,
   isSpecId,
   matchesSpecFilter,
   moduleSpecifier,
@@ -41,6 +43,23 @@ describe("isSpecId", () => {
     expect(isSpecId("client/index.ts")).toBe(false);
     // `?raw` asks the bundler for the text of the file, not for the client.
     expect(isSpecId("./petstore.yaml?raw")).toBe(false);
+  });
+});
+
+describe("isRelativeOrAbsolutePath", () => {
+  it("recognizes relative and absolute filesystem paths", () => {
+    expect(isRelativeOrAbsolutePath("./petstore.yaml")).toBe(true);
+    expect(isRelativeOrAbsolutePath("../shared/petstore.yaml")).toBe(true);
+    expect(isRelativeOrAbsolutePath(".\\petstore.yaml")).toBe(true);
+    expect(isRelativeOrAbsolutePath("..\\shared\\petstore.yaml")).toBe(true);
+    expect(isRelativeOrAbsolutePath("/abs/petstore.yaml")).toBe(true);
+  });
+
+  it("rejects bare package specifiers and subpath imports", () => {
+    expect(isRelativeOrAbsolutePath("acme/petstore.yaml")).toBe(false);
+    expect(isRelativeOrAbsolutePath("@acme/api/petstore.yaml")).toBe(false);
+    expect(isRelativeOrAbsolutePath("petstore.yaml")).toBe(false);
+    expect(isRelativeOrAbsolutePath("#specs/petstore.yaml")).toBe(false);
   });
 });
 
@@ -141,6 +160,30 @@ describe("parseYamlDocument", () => {
     await writeFile(file, "openapi: 3.0.4\npaths: [\n", "utf8");
 
     await expect(isOpenApiFile(file)).rejects.toThrow(/unexpected end|flow/i);
+  });
+
+  it("throws parse errors for malformed single-line JSON OpenAPI specs and BOM-prefixed YAML", async () => {
+    const dir = await tempDir();
+    const jsonSpec = path.join(dir, "broken-json.yaml");
+    await writeFile(jsonSpec, '{"openapi": "3.0.4", "paths": [', "utf8");
+    await expect(isOpenApiFile(jsonSpec)).rejects.toThrow();
+
+    const bomSpec = path.join(dir, "broken-bom.yaml");
+    await writeFile(bomSpec, "\uFEFFopenapi: 3.0.4\npaths: [\n", "utf8");
+    const parsedBom = await readSpecFile(bomSpec);
+    expect(() => assertOpenApiYamlValid(parsedBom)).toThrow();
+  });
+
+  it("ignores malformed non-OpenAPI YAML with indented swagger/openapi keys", async () => {
+    const dir = await tempDir();
+    const config = path.join(dir, "broken-config.yaml");
+    await writeFile(
+      config,
+      "settings:\n  swagger: true\n  broken: [\n",
+      "utf8",
+    );
+
+    await expect(isOpenApiFile(config)).resolves.toBe(false);
   });
 });
 

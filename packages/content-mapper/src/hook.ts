@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
 import type { GeneratorOptions } from "./options.js";
-import { isOpenApiFile, isSpecId } from "./spec.js";
+import { isOpenApiFile, isRelativeOrAbsolutePath, isSpecId } from "./spec.js";
 
 export interface HookOptions extends GeneratorOptions {
   /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
@@ -55,7 +55,11 @@ export async function resolve(
   context: ResolveContext,
   nextResolve: NextResolve,
 ): Promise<ResolvedModule> {
-  if (isSpecId(specifier) && context.parentURL?.startsWith("file:")) {
+  if (
+    isSpecId(specifier) &&
+    context.parentURL?.startsWith("file:") &&
+    (isRelativeOrAbsolutePath(specifier) || specifier.startsWith("file:"))
+  ) {
     let resolved: URL;
     try {
       resolved = new URL(specifier, context.parentURL);

@@ -1,7 +1,7 @@
 {
   "name": "@apical-ts/content-mapper",
   "version": "0.0.0",
-  "private": false,
+  "private": true,
   "description": "Import OpenAPI specifications directly from TypeScript and use the apical-ts client without a separate code-generation step.",
   "type": "module",
   "main": "./dist/index.js",

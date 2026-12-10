@@ -187,9 +187,9 @@ function parseOverrideMapping(
       optionPath,
     );
   }
-  // Path overrides are resolved here but their URL-safety is checked in
-  // `normalizeGeneratorOptions`, where the base directory used to derive the
-  // emitted relative specifier is known. Module specifiers keep `#` and `?`
+  // Path overrides are resolved here, while their URL-safety relative to the
+  // generated schema directory is validated in
+  // `assertUrlSafeFormatOverridePaths`. Module specifiers keep `#` and `?`
   // (e.g. `#tax/code` subpath imports), so only paths are restricted.
   const source: StringFormatOverrideImport = isFilePathSource(rawSource)
     ? { kind: "path", path: path.resolve(baseDir, rawSource) }

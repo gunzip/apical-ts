@@ -14,6 +14,7 @@ import type {
 } from "./options.js";
 import {
   isOpenApiFile,
+  isRelativeOrAbsolutePath,
   isSpecId,
   matchesSpecFilter,
   resolveSpecPath,
@@ -232,6 +233,12 @@ export function apicalOas(options: PluginOptions = {}): EsbuildPluginLike {
         if (args.suffix || !isSpecId(args.path)) {
           return;
         }
+        // Let bare package specifiers, aliases, and `#` subpath imports pass
+        // through to esbuild's default resolver and handle them via the `"file"`
+        // onLoad hook once resolved.
+        if (args.importer && !isRelativeOrAbsolutePath(args.path)) {
+          return;
+        }
         const resolved = args.resolveDir
           ? resolveSpecPath(args.path, undefined, args.resolveDir)
           : resolveSpecPath(args.path, args.importer);
@@ -325,6 +332,11 @@ export function apicalOasRollup(options: PluginOptions = {}): RollupPluginLike {
     name: "apical-oas",
     async resolveId(source, importer) {
       if (!isSpecId(source)) {
+        return null;
+      }
+      // Leave bare package specifiers, aliases, and `#` subpath imports to the
+      // bundler resolver so `load(id)` handles the resolved file path.
+      if (importer && !isRelativeOrAbsolutePath(source)) {
         return null;
       }
       const resolved = resolveSpecPath(source, importer);

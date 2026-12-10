@@ -24,6 +24,8 @@ export interface SpecFilter {
 
 /** One parsed spec/fragment file, memoized on path plus its exact bytes. */
 export interface ParsedSpecFile {
+  /** Raw bytes the parse was produced from; content equality is authoritative. */
+  bytes: Buffer;
   content: string;
   document: unknown;
   mtimeMs: number;
@@ -36,13 +38,7 @@ interface ParsedYamlDocument {
   parseError?: Error;
 }
 
-interface ParsedFileCacheEntry {
-  file: ParsedSpecFile;
-  /** Bytes the parse was produced from; content equality is authoritative. */
-  bytes: Buffer;
-}
-
-const parsedFileCache = new Map<string, ParsedFileCacheEntry>();
+const parsedFileCache = new Map<string, ParsedSpecFile>();
 
 /**
  * Whether an import specifier should be resolved as an OpenAPI document.
@@ -55,6 +51,20 @@ export function isSpecId(id: string): boolean {
     return false;
   }
   return SPEC_EXTENSIONS.has(path.extname(id).toLowerCase());
+}
+
+/**
+ * True when an import specifier is a relative or absolute filesystem path
+ * rather than a bare package specifier or `#` subpath import.
+ */
+export function isRelativeOrAbsolutePath(specifier: string): boolean {
+  return (
+    specifier.startsWith("./") ||
+    specifier.startsWith("../") ||
+    specifier.startsWith(".\\") ||
+    specifier.startsWith("..\\") ||
+    path.isAbsolute(specifier)
+  );
 }
 
 /**
@@ -73,27 +83,25 @@ export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
   const cached = parsedFileCache.get(resolved);
   if (
     cached &&
-    cached.file.mtimeMs === stats.mtimeMs &&
-    cached.file.size === stats.size &&
+    cached.mtimeMs === stats.mtimeMs &&
+    cached.size === stats.size &&
     cached.bytes.equals(bytes)
   ) {
     // Refresh recency so the bounded cache evicts genuinely cold entries.
     parsedFileCache.delete(resolved);
     parsedFileCache.set(resolved, cached);
-    return cached.file;
+    return cached;
   }
 
   const content = bytes.toString("utf8");
   const yamlResult = parseYamlDocumentWithError(content);
-  const parsed: ParsedFileCacheEntry = {
-    file: {
-      content,
-      document: yamlResult.document,
-      mtimeMs: stats.mtimeMs,
-      ...(yamlResult.parseError ? { parseError: yamlResult.parseError } : {}),
-      size: stats.size,
-    },
+  const parsed: ParsedSpecFile = {
     bytes,
+    content,
+    document: yamlResult.document,
+    mtimeMs: stats.mtimeMs,
+    ...(yamlResult.parseError ? { parseError: yamlResult.parseError } : {}),
+    size: stats.size,
   };
   parsedFileCache.delete(resolved);
   parsedFileCache.set(resolved, parsed);
@@ -104,7 +112,7 @@ export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
     }
     parsedFileCache.delete(oldest);
   }
-  return parsed.file;
+  return parsed;
 }
 
 function matchesPath(filePath: string, matcher: PathMatcher): boolean {
@@ -167,12 +175,20 @@ function parseYamlDocumentWithError(content: string): ParsedYamlDocument {
   }
 }
 
-const OPENAPI_HEADER_PATTERN =
-  /^\s*(?:"openapi"|'openapi'|openapi|"swagger"|'swagger'|swagger)\s*:/m;
+const OPENAPI_YAML_HEADER_PATTERN =
+  /^(?:"openapi"|'openapi'|openapi|"swagger"|'swagger'|swagger)\s*:/m;
+const OPENAPI_JSON_HEADER_PATTERN = /^\s*\{\s*"(?:openapi|swagger)"\s*:/;
 
 /** Re-throws YAML syntax diagnostics for documents that identify as OpenAPI. */
 export function assertOpenApiYamlValid(spec: ParsedSpecFile): void {
-  if (spec.parseError && OPENAPI_HEADER_PATTERN.test(spec.content)) {
+  if (!spec.parseError) {
+    return;
+  }
+  const withoutBom = spec.content.replace(/^\uFEFF/, "");
+  if (
+    OPENAPI_YAML_HEADER_PATTERN.test(withoutBom) ||
+    OPENAPI_JSON_HEADER_PATTERN.test(withoutBom)
+  ) {
     throw spec.parseError;
   }
 }

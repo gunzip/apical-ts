@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -1255,6 +1256,158 @@ describe("ensureGenerated", () => {
       generate: fakeGenerate(),
     });
 
+    expect(createRequire(path.join(outDir, "client.ts")).resolve("zod")).toBe(
+      await realpath(path.join(zodPackage, "index.js")),
+    );
+  });
+
+  it("skips linking node_modules when the cache sits inside the project root", async () => {
+    const project = await tempDir();
+    const specPath = await specFile(project, "openapi: 3.0.4\n");
+    const zodPackage = path.join(project, "node_modules", "zod");
+    await mkdir(zodPackage, { recursive: true });
+    await writeFile(
+      path.join(zodPackage, "package.json"),
+      JSON.stringify({ main: "index.js" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(zodPackage, "index.js"),
+      "module.exports = {};\n",
+      "utf8",
+    );
+
+    const outDir = await ensureGenerated(specPath, {
+      baseDir: project,
+      generate: fakeGenerate(),
+    });
+
+    await expect(exists(path.join(outDir, "node_modules"))).resolves.toBe(
+      false,
+    );
+  });
+
+  it("prefers an ancestor node_modules holding zod in a monorepo for external caches", async () => {
+    const monorepo = await tempDir();
+    const cacheDir = await tempDir();
+    const appDir = path.join(monorepo, "packages", "app");
+    await mkdir(path.join(appDir, "node_modules"), { recursive: true });
+    const rootZod = path.join(monorepo, "node_modules", "zod");
+    await mkdir(rootZod, { recursive: true });
+    await writeFile(
+      path.join(rootZod, "package.json"),
+      JSON.stringify({ main: "index.js" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(rootZod, "index.js"),
+      "module.exports = {};\n",
+      "utf8",
+    );
+    const specPath = await specFile(appDir, "openapi: 3.0.4\n");
+
+    const outDir = await ensureGenerated(specPath, {
+      baseDir: appDir,
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+
+    expect(createRequire(path.join(outDir, "client.ts")).resolve("zod")).toBe(
+      await realpath(path.join(rootZod, "index.js")),
+    );
+  });
+
+  it("reuses the cache for specs containing non-UTF-8 bytes in comments", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = path.join(directory, "non-utf8.yaml");
+    await writeFile(
+      specPath,
+      Buffer.concat([
+        Buffer.from("openapi: 3.0.4\n# "),
+        Buffer.from([0xff]),
+        Buffer.from("\n"),
+      ]),
+    );
+    const baseGenerate = fakeClientGenerate();
+    const generate = vi.fn(baseGenerate);
+
+    await buildVirtualModuleWithDeps(specPath, { cacheDir, generate });
+    await buildVirtualModuleWithDeps(specPath, { cacheDir, generate });
+
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("reclaims a stale .prune-lock-reclaim directory left by a dead process", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = await specFile(directory, "openapi: 3.0.4\n");
+    const reclaimDir = path.join(cacheDir, ".prune-lock-reclaim");
+    await mkdir(reclaimDir, { recursive: true });
+    await writeFile(
+      path.join(reclaimDir, "owner"),
+      JSON.stringify({ at: Date.now(), pid: 999_999, token: "dead" }),
+      "utf8",
+    );
+
+    await ensureGenerated(specPath, {
+      cacheDir,
+      generate: fakeGenerate(),
+      isProcessAlive: (pid) => pid !== 999_999,
+    });
+
+    await expect(exists(reclaimDir)).resolves.toBe(false);
+  });
+
+  it("does not recreate an incomplete directory if a warm entry is pruned before pinning", async () => {
+    const project = await tempDir();
+    const cacheDir = await tempDir();
+    const specPath = await specFile(project, "openapi: 3.0.4\n");
+    const zodPackage = path.join(project, "node_modules", "zod");
+    await mkdir(zodPackage, { recursive: true });
+    await writeFile(
+      path.join(zodPackage, "package.json"),
+      JSON.stringify({ main: "index.js" }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(zodPackage, "index.js"),
+      "module.exports = {};\n",
+      "utf8",
+    );
+
+    const firstOutDir = await ensureGenerated(specPath, {
+      baseDir: project,
+      cacheDir,
+      generate: fakeGenerate(),
+    });
+    // Simulate a concurrent pruner holding the prune lock and deleting the entry
+    // while our warm-cache lookup is waiting to pin it.
+    const pruneLock = path.join(cacheDir, ".prune-lock");
+    await mkdir(pruneLock, { recursive: true });
+    await writeFile(
+      path.join(pruneLock, "owner"),
+      JSON.stringify({ at: Date.now(), pid: 999_999, token: "pruner" }),
+      "utf8",
+    );
+
+    let pruned = false;
+    const generate = vi.fn(fakeGenerate());
+    const outDir = await ensureGenerated(specPath, {
+      baseDir: project,
+      cacheDir,
+      generate,
+      isProcessAlive: (pid) => {
+        if (pid === 999_999 && !pruned) {
+          pruned = true;
+          rmSync(firstOutDir, { recursive: true, force: true });
+        }
+        return pid !== 999_999;
+      },
+    });
+
+    expect(outDir).toBe(firstOutDir);
+    expect(generate).toHaveBeenCalledTimes(1);
     expect(createRequire(path.join(outDir, "client.ts")).resolve("zod")).toBe(
       await realpath(path.join(zodPackage, "index.js")),
     );

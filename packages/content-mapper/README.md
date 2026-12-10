@@ -305,8 +305,11 @@ it is the same price whether the client was generated ahead of time or not.
   no corresponding location in the original file". There is no span mapping back
   to the YAML yet.
 - The flat `export *` facade merges operations, schemas and client runtime
-  exports into one module, so a schema colliding with an operation ID or a
-  runtime export (`GlobalConfig`, `AuthHeaders`, etc.) can cause `TS2308`.
+  exports into one module. When generated modules share an export name (for
+  example a component schema named `GlobalConfig` colliding with
+  `client/runtime.ts`), the colliding module is re-exported as a namespace
+  (`export * as runtime from ...`, or `<name>Module` if taken) instead of
+  failing with `TS2308`.
 - `tsc --watch` watches the entry spec only (TypeScript's content-mapper
   protocol has no dependency list yet). esbuild, Rollup and Vite watch mode
   watch local `$ref` targets as well.
