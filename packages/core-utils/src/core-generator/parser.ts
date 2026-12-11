@@ -24,8 +24,9 @@ export async function parseOpenAPI(
 
 export async function parseOpenAPIDocument(
   filePathOrUrl: string,
+  content?: string,
 ): Promise<unknown> {
-  const fileContent = await fetchContent(filePathOrUrl);
+  const fileContent = content ?? (await fetchContent(filePathOrUrl));
   return parseOpenAPIContent(fileContent, filePathOrUrl);
 }
 

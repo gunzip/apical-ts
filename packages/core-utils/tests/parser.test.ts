@@ -51,4 +51,62 @@ describe("OpenAPI parser", () => {
     const parsed = await parseOpenAPIDocument(specPath);
     expect(hasExternalRefPointers(parsed)).toBe(true);
   });
+
+  it("parses supplied in-memory content instead of reading filePath from disk", async () => {
+    const nonExistentYamlPath = fileURLToPath(
+      new URL("./fixtures/does-not-exist-in-memory.yaml", import.meta.url),
+    );
+    const inMemoryYaml = [
+      "openapi: 3.1.0",
+      "info:",
+      "  title: InMemory",
+      "  version: 1.0.0",
+      "paths: {}",
+    ].join("\n");
+
+    const parsedYaml = await parseOpenAPIDocument(
+      nonExistentYamlPath,
+      inMemoryYaml,
+    );
+    expect(parsedYaml).toMatchObject({
+      info: { title: "InMemory", version: "1.0.0" },
+      openapi: "3.1.0",
+    });
+
+    const onDiskPath = fileURLToPath(
+      new URL("./fixtures/internal-refs.yaml", import.meta.url),
+    );
+    const overriddenYaml = [
+      "openapi: 3.0.4",
+      "info:",
+      "  title: OverriddenTitle",
+      "  version: 2.0.0",
+      "paths: {}",
+    ].join("\n");
+
+    const parsedOverride = await parseOpenAPIDocument(
+      onDiskPath,
+      overriddenYaml,
+    );
+    expect(parsedOverride).toMatchObject({
+      info: { title: "OverriddenTitle", version: "2.0.0" },
+      openapi: "3.0.4",
+    });
+
+    const nonExistentJsonPath = fileURLToPath(
+      new URL("./fixtures/does-not-exist-in-memory.json", import.meta.url),
+    );
+    const parsedJson = await parseOpenAPIDocument(
+      nonExistentJsonPath,
+      JSON.stringify({
+        info: { title: "JsonInMemory", version: "1.0.0" },
+        openapi: "3.1.0",
+        paths: {},
+      }),
+    );
+    expect(parsedJson).toMatchObject({
+      info: { title: "JsonInMemory", version: "1.0.0" },
+      openapi: "3.1.0",
+    });
+  });
 });

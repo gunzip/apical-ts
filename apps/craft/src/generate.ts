@@ -71,6 +71,13 @@ export interface GenerationOptions {
   generateRoutes?: boolean;
   generateServer?: boolean;
   input: string;
+  /**
+   * Optional in-memory OpenAPI/JSON Schema document text. When supplied,
+   * generation parses this string instead of reading `input` from disk while
+   * still using `input` as the base path for format detection and external
+   * `$ref` resolution.
+   */
+  inputContent?: string;
   output: string;
   /** Enable timing breakdown of major phases */
   profile?: boolean;
@@ -108,6 +115,7 @@ export async function generate(options: GenerationOptions): Promise<void> {
     generateRoutes: genRoutes = false,
     generateServer: genServer = false,
     input,
+    inputContent,
     output,
     profile = false,
   } = options;
@@ -125,6 +133,7 @@ export async function generate(options: GenerationOptions): Promise<void> {
       generateServer: genServer,
     },
     profiler,
+    inputContent,
   );
   profiler?.end("parse+preprocess");
 
@@ -232,9 +241,10 @@ async function parseAndPreprocessOpenAPI(
     generateServer: boolean;
   },
   profiler?: Profiler,
+  inputContent?: string,
 ): Promise<OpenAPIObject> {
   profiler?.start("parse:load-source");
-  const parsedOpenApi = await parseOpenAPIDocument(input);
+  const parsedOpenApi = await parseOpenAPIDocument(input, inputContent);
   profiler?.end("parse:load-source");
 
   profiler?.start("parse:detect-external-refs");
@@ -245,9 +255,18 @@ async function parseAndPreprocessOpenAPI(
   if (hasExternalRefs) {
     try {
       profiler?.start("parse:bundle-external-refs");
-      documentToConvert = await $RefParser.bundle(input, {
-        mutateInputSchema: false,
-      });
+      documentToConvert =
+        inputContent !== undefined
+          ? await $RefParser.bundle(
+              input,
+              parsedOpenApi as Parameters<typeof $RefParser.bundle>[1],
+              {
+                mutateInputSchema: false,
+              },
+            )
+          : await $RefParser.bundle(input, {
+              mutateInputSchema: false,
+            });
       profiler?.end("parse:bundle-external-refs");
       console.log("✅ Successfully resolved external $ref pointers");
     } catch (error) {

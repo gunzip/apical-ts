@@ -501,4 +501,59 @@ describe("createProtocolHandler", () => {
       "Project has not been opened",
     );
   });
+
+  it("forwards params.content to buildModule with and without project options", async () => {
+    const buildModule = vi.fn(async () => FACADE);
+    const handler = createProtocolHandler({ buildModule });
+    await open(handler);
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "transform",
+        params: {
+          content: "openapi: 3.0.4\ninfo:\n  title: Unsaved\n",
+          fileName: "/app/petstore.yaml",
+          projectHandle: "p1",
+        },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenLastCalledWith("/app/petstore.yaml", {
+      content: "openapi: 3.0.4\ninfo:\n  title: Unsaved\n",
+    });
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "openProject",
+        params: {
+          configFileName: "/repo/tsconfig.json",
+          options: { extraProps: "strict" },
+          projectHandle: "p2",
+        },
+      }),
+    );
+
+    await handler.handleMessage(
+      encode({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "transform",
+        params: {
+          content: "openapi: 3.0.4\ninfo:\n  title: Merged\n",
+          fileName: "petstore.yaml",
+          projectHandle: "p2",
+        },
+      }),
+    );
+
+    expect(buildModule).toHaveBeenLastCalledWith("/repo/petstore.yaml", {
+      baseDir: "/repo",
+      content: "openapi: 3.0.4\ninfo:\n  title: Merged\n",
+      extraProps: "strict",
+    });
+  });
 });

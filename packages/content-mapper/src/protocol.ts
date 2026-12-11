@@ -335,11 +335,15 @@ export function createProtocolHandler(
     const specPath = path.isAbsolute(fileName)
       ? fileName
       : path.resolve(projectOptions?.baseDir ?? process.cwd(), fileName);
+    const content =
+      typeof params?.["content"] === "string" ? params["content"] : undefined;
+    const callOptions: EnsureGeneratedOptions | undefined =
+      content !== undefined ? { ...projectOptions, content } : projectOptions;
 
     try {
       const text = await withStdoutSuppressed(() =>
-        projectOptions
-          ? buildModule(specPath, projectOptions)
+        callOptions
+          ? buildModule(specPath, callOptions)
           : buildModule(specPath),
       );
       return { extension: ".ts", text };
