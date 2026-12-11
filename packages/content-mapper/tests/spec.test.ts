@@ -12,6 +12,7 @@ import {
   isSpecId,
   matchesSpecFilter,
   moduleSpecifier,
+  parseSpecContent,
   parseYamlDocument,
   readSpecFile,
   resolveSpecPath,
@@ -400,5 +401,28 @@ describe("moduleSpecifier", () => {
     expect(moduleSpecifier(from, "/app/.apical/abc/index.ts", {})).toBe(
       "./.apical/abc/index.ts",
     );
+  });
+});
+
+describe("parseSpecContent", () => {
+  it("parses valid OpenAPI, non-OpenAPI, and invalid YAML buffers in memory", () => {
+    const openapi = parseSpecContent(
+      "openapi: 3.0.4\ninfo:\n  title: Mem\n  version: 1.0.0\n",
+    );
+    expect(openapi.parseError).toBeUndefined();
+    expect(documentLooksLikeOpenApi(openapi.document)).toBe(true);
+    expect(() => assertOpenApiYamlValid(openapi)).not.toThrow();
+
+    const fragment = parseSpecContent("Pet:\n  type: object\n");
+    expect(fragment.parseError).toBeUndefined();
+    expect(documentLooksLikeOpenApi(fragment.document)).toBe(false);
+
+    const invalidOpenApi = parseSpecContent("openapi: 3.0.4\npaths: [broken\n");
+    expect(invalidOpenApi.parseError).toBeInstanceOf(Error);
+    expect(() => assertOpenApiYamlValid(invalidOpenApi)).toThrow();
+
+    const invalidOther = parseSpecContent("other: [broken\n");
+    expect(invalidOther.parseError).toBeInstanceOf(Error);
+    expect(() => assertOpenApiYamlValid(invalidOther)).not.toThrow();
   });
 });

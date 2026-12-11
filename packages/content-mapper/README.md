@@ -329,8 +329,9 @@ it is the same price whether the client was generated ahead of time or not.
 - Editor support needs TypeScript 7.1 with content mappers enabled and trusted
   workspace; `tsc` and the language service share the code path, but only `tsc`
   is covered by the tests here.
-- Generation reads the spec from disk, so unsaved edits produce types for the
-  last saved version.
+- TypeScript 7.1 `transform` passes the editor's current buffer (`content`), so
+  unsaved edits to the entry spec refresh types live without restarting the TS
+  server; external `$ref` files are still read from disk.
 - Diagnostics inside generated code appear as "location is in virtual code with
   no corresponding location in the original file". There is no span mapping back
   to the YAML yet.

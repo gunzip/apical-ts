@@ -41,6 +41,7 @@ import {
 import {
   assertOpenApiYamlValid,
   documentLooksLikeOpenApi,
+  parseSpecContent,
   readSpecFile,
 } from "./spec.js";
 
@@ -62,6 +63,7 @@ export interface GenerateInput {
   generateRoutes?: boolean;
   generateServer?: boolean;
   input: string;
+  inputContent?: string;
   output: string;
 }
 
@@ -86,6 +88,13 @@ export interface EnsureGeneratedOptions extends GeneratorOptions {
   baseDir?: string;
   /** Overrides the default cache root (beside a project-local spec, else `<baseDir>/.apical`). */
   cacheDir?: string;
+  /**
+   * Optional in-memory content of `specPath` (e.g. an unsaved editor buffer
+   * supplied by TypeScript's content-mapper `transform` request). When set,
+   * generation hashes and parses this content instead of reading `specPath`
+   * from disk, while still resolving relative `$ref`s against `specPath`.
+   */
+  content?: string;
   /** Seam for tests; defaults to the real apical-ts pipeline. */
   generate?: GenerateFn;
   /** Seam for tests; checks whether a PID is still running. */
@@ -527,6 +536,7 @@ interface GenerateAndPublishParams {
   checkAlive: (pid: number) => boolean;
   generate: GenerateFn;
   generatorOptions: NormalizedGeneratorOptions | undefined;
+  inputContent: string | undefined;
   inputs: SpecInputs;
   key: string;
   linkedNodeModulesDir: string | undefined;
@@ -549,6 +559,7 @@ async function generateAndPublish({
   checkAlive,
   generate,
   generatorOptions,
+  inputContent,
   inputs,
   key,
   linkedNodeModulesDir,
@@ -592,6 +603,7 @@ async function generateAndPublish({
       ...(generatorOptions?.includeRoutes ? { generateRoutes: true } : {}),
       ...(generatorOptions?.includeServer ? { generateServer: true } : {}),
       input: specPath,
+      ...(inputContent !== undefined ? { inputContent } : {}),
       output: staging,
       ...(generatorOptions?.extraProps !== undefined
         ? { extraProps: generatorOptions.extraProps }
@@ -603,7 +615,10 @@ async function generateAndPublish({
     await generate(generateInput);
     await linkProjectDependencies(staging, linkedNodeModulesDir);
 
-    const recheck = await collectSpecInputs(specPath);
+    const recheck =
+      inputContent !== undefined
+        ? await collectSpecInputs(specPath, inputs.entryContent)
+        : await collectSpecInputs(specPath);
     const recheckedKey = cacheKey(
       recheck.entryContent,
       craftVersion(),
@@ -774,7 +789,10 @@ async function ensureGeneratedForInputs(
       if (attempts >= MAX_GENERATION_ATTEMPTS) {
         throw exhausted();
       }
-      inputs = await collectSpecInputs(resolvedSpec);
+      inputs =
+        options.content !== undefined
+          ? await collectSpecInputs(resolvedSpec, initialInputs.entryContent)
+          : await collectSpecInputs(resolvedSpec);
       continue;
     }
 
@@ -783,6 +801,7 @@ async function ensureGeneratedForInputs(
       checkAlive,
       generate,
       generatorOptions: normalizedOptions,
+      inputContent: options.content,
       inputs,
       key,
       linkedNodeModulesDir: externalNodeModulesDir,
@@ -826,7 +845,13 @@ export async function ensureGenerated(
   options: EnsureGeneratedOptions = {},
 ): Promise<string> {
   const resolvedSpec = path.resolve(specPath);
-  const inputs = await collectSpecInputs(resolvedSpec);
+  const entry =
+    options.content !== undefined
+      ? parseSpecContent(options.content)
+      : undefined;
+  const inputs = entry
+    ? await collectSpecInputs(resolvedSpec, entry.bytes, entry.document)
+    : await collectSpecInputs(resolvedSpec);
   const { outDir } = await ensureGeneratedForInputs(
     resolvedSpec,
     inputs,
@@ -849,7 +874,10 @@ export async function buildVirtualModuleWithDeps(
   options: VirtualModuleOptions = {},
 ): Promise<VirtualModuleResult> {
   const resolvedEntry = path.resolve(specPath);
-  const entry = await readSpecFile(resolvedEntry);
+  const entry =
+    options.content !== undefined
+      ? parseSpecContent(options.content)
+      : await readSpecFile(resolvedEntry);
   assertOpenApiYamlValid(entry);
   if (!documentLooksLikeOpenApi(entry.document)) {
     return {

@@ -16,6 +16,7 @@ export { resolveResponseReference } from "./core-generator/openapi-utils.js";
 export { createPackageFiles } from "./core-generator/package-generator.js";
 export {
   convertParsedOpenAPI,
+  fetchOpenAPIContent,
   hasExternalRefPointers,
   parseOpenAPI,
   parseOpenAPIDocument,
