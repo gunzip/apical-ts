@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     coverage: {
-      exclude: ["tests/**/*", "src/mapper.ts", "src/register.ts"],
+      exclude: ["tests/**/*", "src/cli.ts", "src/mapper.ts", "src/register.ts"],
       include: ["src/**/*"],
       reporter: ["text", "json", "json-summary", "html"],
       thresholds: {

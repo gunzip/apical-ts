@@ -270,4 +270,135 @@ describe("load", () => {
     await expect(failure).rejects.toThrow(/Tax#Code\.ts/);
     expect(nextLoad).not.toHaveBeenCalled();
   });
+
+  it("inherits options from tsconfig.json and honors explicit overrides and tsconfig: false", async () => {
+    const projectDir = await mkdtemp(path.join(tmpdir(), "cm-hook-tsconfig-"));
+    try {
+      const taxCodePath = path.join(projectDir, "TaxCode.ts");
+      const specPath = path.join(projectDir, "api.yaml");
+      await writeFile(
+        taxCodePath,
+        'import { z } from "zod";\nexport const TaxCode = z.string();\n',
+        "utf8",
+      );
+      await writeFile(
+        specPath,
+        [
+          "openapi: 3.0.4",
+          "info: { title: HookTsconfig, version: 1.0.0 }",
+          "paths:",
+          "  /items:",
+          "    get:",
+          "      operationId: listItems",
+          "      responses:",
+          '        "200":',
+          "          description: ok",
+          "components:",
+          "  schemas:",
+          "    Person:",
+          "      type: object",
+          "      required: [taxCode]",
+          "      properties:",
+          "        taxCode:",
+          "          type: string",
+          "          format: tax-code",
+        ].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        path.join(projectDir, "tsconfig.json"),
+        JSON.stringify({
+          contentMappers: [
+            {
+              extensions: [".yaml"],
+              options: {
+                cacheDir: "./.hook-cache",
+                extraProps: "strict",
+                formatOverrides: { "tax-code": "./TaxCode.ts#TaxCode" },
+                includeRoutes: true,
+                includeServer: true,
+              },
+              package: "@apical-ts/content-mapper",
+            },
+          ],
+        }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(projectDir, "tsconfig.alt.json"),
+        JSON.stringify({
+          contentMappers: [
+            {
+              extensions: [".yaml"],
+              options: {
+                extraProps: "loose",
+                includeRoutes: true,
+              },
+              package: "@apical-ts/content-mapper",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      initialize({ baseDir: projectDir });
+      const inherited = await load(
+        pathToFileURL(specPath).href,
+        undefined,
+        nextLoad,
+      );
+      const inheritedSource = inherited.source as string;
+      expect(inheritedSource).toContain("export * as routes from ");
+      expect(inheritedSource).toContain("export * as server from ");
+      expect(inheritedSource).toContain(".hook-cache");
+      const schemaMatch = /from "([^"]+schemas\/index\.ts)"/.exec(
+        inheritedSource,
+      );
+      const personTs = await readFile(
+        path.join(
+          path.dirname(path.resolve(path.dirname(specPath), schemaMatch![1]!)),
+          "Person.ts",
+        ),
+        "utf8",
+      );
+      expect(personTs).toContain(".strict()");
+      expect(personTs).toContain("TaxCode");
+
+      initialize({
+        baseDir: projectDir,
+        extraProps: "loose",
+        includeServer: false,
+      });
+      const overridden = await load(
+        pathToFileURL(specPath).href,
+        undefined,
+        nextLoad,
+      );
+      expect(overridden.source as string).toContain("export * as routes from ");
+      expect(overridden.source as string).not.toContain(
+        "export * as server from ",
+      );
+
+      initialize({ baseDir: projectDir, tsconfig: false });
+      const disabled = await load(
+        pathToFileURL(specPath).href,
+        undefined,
+        nextLoad,
+      );
+      expect(disabled.source as string).not.toContain(
+        "export * as routes from ",
+      );
+
+      initialize({ baseDir: projectDir, tsconfig: "./tsconfig.alt.json" });
+      const custom = await load(
+        pathToFileURL(specPath).href,
+        undefined,
+        nextLoad,
+      );
+      expect(custom.source as string).toContain("export * as routes from ");
+      expect(custom.source as string).not.toContain("export * as server from ");
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
 });

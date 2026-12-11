@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildVirtualModule, withStdoutSuppressed } from "./generator.js";
 import type { GeneratorOptions } from "./options.js";
 import { isOpenApiFile, isRelativeOrAbsolutePath, isSpecId } from "./spec.js";
+import { mergeWithTsconfigOptions } from "./tsconfig.js";
 
 export interface HookOptions extends GeneratorOptions {
   /** Base directory for resolving relative `cacheDir` and `formatOverrides` paths. */
@@ -12,6 +13,11 @@ export interface HookOptions extends GeneratorOptions {
   cacheDir?: string;
   /** Minimum age (ms) before older cache revisions for the same spec/options are pruned. */
   pruneGraceMs?: number;
+  /**
+   * Path to a `tsconfig.json` whose `contentMappers[].options` are inherited
+   * automatically, or `false` to disable `tsconfig.json` lookup.
+   */
+  tsconfig?: string | false;
 }
 
 interface ResolveContext {
@@ -98,9 +104,10 @@ export async function load(
     if (!parsed.search && !parsed.hash && isSpecId(parsed.pathname)) {
       const filePath = fileURLToPath(parsed);
       if (await isOpenApiFile(filePath)) {
+        const effectiveOptions = mergeWithTsconfigOptions(hookOptions ?? {});
         const source = await withStdoutSuppressed(() =>
           buildVirtualModule(filePath, {
-            ...hookOptions,
+            ...effectiveOptions,
             // Node resolves specifiers as URLs, so path segments in the
             // generated imports must be percent-encoded.
             urlSpecifiers: true,
