@@ -53,6 +53,28 @@ pnpm add @apical-ts/content-mapper zod @standard-schema/spec
 pnpm add -D typescript@rc
 ```
 
+Run the setup CLI to configure `tsconfig.json`, `.gitignore`, and `typecheck`
+scripts automatically:
+
+```bash
+npx @apical-ts/content-mapper init
+```
+
+Or extend the bundled `tsconfig` preset for default options:
+
+```json
+{
+  "extends": "@apical-ts/content-mapper/tsconfig",
+  "compilerOptions": {
+    "module": "nodenext",
+    "moduleResolution": "nodenext"
+  }
+}
+```
+
+For full manual control (or when combining multiple `contentMappers`), declare
+the mapper explicitly in `tsconfig.json`:
+
 ```json
 {
   "compilerOptions": {
@@ -69,6 +91,9 @@ pnpm add -D typescript@rc
   ]
 }
 ```
+
+Use `npx @apical-ts/content-mapper doctor` at any time to verify Node,
+dependencies, `tsconfig.json`, `.gitignore`, and `--runExternalCode` scripts.
 
 Add `.apical` to `.gitignore`: generated output is cached beside a project-local
 spec, under the project root for a spec from outside the project or from an
@@ -159,11 +184,12 @@ them when the application never imports them.
 
 ## Generator options
 
-Pass `extraProps` (`"strip"`, `"loose"`, or `"strict"`), `formatOverrides`,
-`includeRoutes` and `includeServer` in `tsconfig.json`
-`contentMappers[].options`, and pass the same options to `apicalOas()` /
-`apicalOasRollup()` or `registerHook()` so type checking, bundling, and Node
-execution reuse the same cache entry:
+Configure `extraProps` (`"strip"`, `"loose"`, or `"strict"`), `formatOverrides`,
+`cacheDir`, `includeRoutes` and `includeServer` once in `tsconfig.json`
+`contentMappers[].options`. `apicalOas()`, `apicalOasRollup()`,
+`registerHook()`, and `node --import @apical-ts/content-mapper/register`
+automatically inherit those options from the nearest `tsconfig.json` so type
+checking, bundling, and Node execution share the same cache entry:
 
 ```json
 {
@@ -182,10 +208,12 @@ execution reuse the same cache entry:
 }
 ```
 
+You can still override individual options in code, point to a specific config
+with `tsconfig: "./tsconfig.app.json"`, or opt out with `tsconfig: false`:
+
 ```js
 apicalOasRollup({
-  extraProps: "strict",
-  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
+  extraProps: "loose",
 });
 ```
 
@@ -193,8 +221,7 @@ apicalOasRollup({
 import { registerHook } from "@apical-ts/content-mapper";
 
 registerHook({
-  extraProps: "strict",
-  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
+  tsconfig: "./tsconfig.app.json",
 });
 ```
 

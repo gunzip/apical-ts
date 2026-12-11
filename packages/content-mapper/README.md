@@ -42,7 +42,53 @@ pnpm add @apical-ts/content-mapper zod @standard-schema/spec
 pnpm add -D typescript@rc
 ```
 
-Declare the mapper in `tsconfig.json`:
+### Option 1: Guided setup CLI (recommended)
+
+Run the setup generator in your project root:
+
+```bash
+npx @apical-ts/content-mapper init
+# or with pnpm:
+pnpm exec apical-content-mapper init
+```
+
+`init` detects your package manager, bundler/test runner (`vite`, `vitest`,
+`tsup`, `esbuild`, `rollup`, or Node), and solution-style `tsconfig.json`
+`references`, then idempotently:
+
+- patches `tsconfig.json` (extending `@apical-ts/content-mapper/tsconfig` by
+  default, or writing explicit `contentMappers` when options are specified,
+  preserving JSONC comments and other mappers),
+- adds the cache folder (`.apical` by default) to `.gitignore`,
+- ensures `package.json` `typecheck` scripts pass `--runExternalCode`, and
+- prints install commands for any missing dependencies plus bundler snippets.
+
+Useful flags: `--yes` (non-interactive), `--dry-run`, `--extra-props <mode>`,
+`--include-routes`, `--include-server`, `--cache-dir <dir>`, `--no-extends`,
+`--tsconfig <path>`.
+
+### Option 2: Shareable tsconfig preset
+
+For default options, extend the bundled preset in `tsconfig.json`:
+
+```json
+{
+  "extends": "@apical-ts/content-mapper/tsconfig",
+  "compilerOptions": {
+    "module": "nodenext",
+    "moduleResolution": "nodenext"
+  }
+}
+```
+
+Note: TypeScript replaces an inherited `contentMappers` array if a child
+`tsconfig.json` defines its own `contentMappers`. If you need custom generator
+`options` or additional content mappers, use Option 1 (`init --extra-props ...`)
+or Option 3 below.
+
+### Option 3: Manual `tsconfig.json`
+
+Declare the mapper explicitly in `tsconfig.json`:
 
 ```json
 {
@@ -70,6 +116,16 @@ tsc --noEmit --runExternalCode
 `allowImportingTsExtensions` is required in your `tsconfig.json` because the
 generated code imports its own files with explicit `.ts` extensions.
 
+### Verifying your setup (`doctor`)
+
+Run `doctor` to diagnose Node, TypeScript, Zod, `tsconfig.json` (including
+solution-style references and `.json` `TS18066` checks), `.gitignore`, and
+`package.json` scripts:
+
+```bash
+npx @apical-ts/content-mapper doctor
+```
+
 ## Configuring baseURL, auth and fetch
 
 The module re-exports `globalConfig` from the generated client runtime. Override
@@ -90,10 +146,13 @@ const res = await getPetById(
 
 ## Generator options
 
-Pass `@apical-ts/craft` options through `tsconfig.json`
-`contentMappers[].options` and match them in your bundler plugin (`apicalOas()`
-/ `apicalOasRollup()`) or Node loader (`registerHook()`) so type checking,
-bundling, and runtime execution share the same cache hash:
+Configure `@apical-ts/content-mapper` options once in `tsconfig.json`
+`contentMappers[].options`. Both the bundler plugins (`apicalOas()` /
+`apicalOasRollup()`) and the Node loader (`@apical-ts/content-mapper/register` /
+`registerHook()`) automatically read those options from the nearest
+`tsconfig.json` (including `extends` chains and unambiguous solution-style
+`references`), so type checking, bundling, and runtime execution share the same
+cache hash out of the box:
 
 ```json
 {
@@ -148,19 +207,24 @@ key, and they are only paid by the apps that ask for them. The namespace exports
 are plain `export * as` re-exports, so bundlers drop them entirely when the
 application does not import `routes` or `server`.
 
-For Node runs with generator options, register the loader programmatically
-before importing the spec:
+With those options in `tsconfig.json`, `apicalOas()`, `apicalOasRollup()`, and
+`node --import @apical-ts/content-mapper/register` pick them up automatically.
+You can still pass explicit options in JS/TS to override individual settings,
+point to a specific config with `tsconfig: "./tsconfig.app.json"`, or opt out of
+auto-loading with `tsconfig: false`:
 
 ```ts
-import { register } from "node:module";
 import { registerHook } from "@apical-ts/content-mapper";
 
-registerHook({
-  extraProps: "strict",
-  formatOverrides: { "tax-code": "./src/schemas/TaxCode.ts#TaxCode" },
-});
+// Inherits tsconfig.json by default, overriding only extraProps:
+registerHook({ extraProps: "loose" });
+
+// Or point to a specific tsconfig / disable auto-loading:
+registerHook({ tsconfig: "./tsconfig.app.json" });
+registerHook({ tsconfig: false, extraProps: "strict" });
 
 // Or with node:module directly via the exported ./hook subpath:
+import { register } from "node:module";
 register("@apical-ts/content-mapper/hook", import.meta.url, {
   data: { baseDir: process.cwd(), extraProps: "strict" },
 });
@@ -304,8 +368,9 @@ export default defineConfig({ plugins: [apicalOasRollup()] });
 Both plugins run the same generator, so generation happens inside the build and
 there is no separate step to remember. Rollup gets `moduleSideEffects: false`
 from the plugin; esbuild reaches the same result through its own analysis.
-Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; you can also pass
-`{ include, exclude, cacheDir, extraProps, formatOverrides, includeRoutes, includeServer }`
+Non-OpenAPI `.yaml`/`.yml` files are passed through untouched; plugins also
+inherit `contentMappers[].options` from `tsconfig.json` by default, and accept
+`{ include, exclude, cacheDir, extraProps, formatOverrides, includeRoutes, includeServer, tsconfig }`
 options (e.g.
 `apicalOasRollup({ include: /\.openapi\.ya?ml$/, extraProps: "strict" })`).
 

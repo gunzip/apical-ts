@@ -32,6 +32,11 @@ export {
 
 export { type PathMatcher, type SpecFilter } from "./spec.js";
 
+export {
+  loadTsconfigMapperOptions,
+  type TsconfigMapperOptions,
+} from "./tsconfig.js";
+
 /**
  * Registers the Node OpenAPI loader hook with optional generator configuration
  * (`extraProps`, `formatOverrides`, `cacheDir`).

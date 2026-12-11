@@ -12,6 +12,7 @@ import type {
   GeneratorOptions,
   StringFormatOverride,
 } from "./options.js";
+import { mergeWithTsconfigOptions } from "./tsconfig.js";
 import {
   isOpenApiFile,
   isRelativeOrAbsolutePath,
@@ -39,27 +40,17 @@ export interface PluginOptions extends SpecFilter, GeneratorOptions {
   baseDir?: string;
   /** Overrides the default `<specDir>/.apical` cache root. */
   cacheDir?: string;
+  /**
+   * Path to a `tsconfig.json` whose `contentMappers[].options` are inherited
+   * automatically, or `false` to disable `tsconfig.json` lookup.
+   */
+  tsconfig?: string | false;
 }
 
 function toEnsureGeneratedOptions(
   options: PluginOptions,
 ): EnsureGeneratedOptions {
-  return {
-    ...(options.baseDir !== undefined ? { baseDir: options.baseDir } : {}),
-    ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
-    ...(options.extraProps !== undefined
-      ? { extraProps: options.extraProps }
-      : {}),
-    ...(options.formatOverrides !== undefined
-      ? { formatOverrides: options.formatOverrides }
-      : {}),
-    ...(options.includeRoutes !== undefined
-      ? { includeRoutes: options.includeRoutes }
-      : {}),
-    ...(options.includeServer !== undefined
-      ? { includeServer: options.includeServer }
-      : {}),
-  };
+  return mergeWithTsconfigOptions(options);
 }
 
 /** Minimal structural types, so the package needs neither esbuild nor vite. */

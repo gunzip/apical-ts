@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "contentMappers": [
+    {
+      "package": ".",
+      "extensions": [".yaml", ".yml"]
+    }
+  ]
+}

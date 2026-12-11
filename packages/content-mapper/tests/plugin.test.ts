@@ -603,4 +603,137 @@ describe("apicalOasRollup (vite, rollup)", () => {
       await rm(formatSpecDir, { recursive: true, force: true });
     }
   });
+
+  it("inherits tsconfig.json options in both plugins, honors explicit overrides, and supports tsconfig: false", async () => {
+    const projectDir = await mkdtemp(
+      path.join(tmpdir(), "cm-plugin-tsconfig-"),
+    );
+    try {
+      const customCache = path.join(projectDir, ".custom-cache");
+      const taxCodePath = path.join(projectDir, "TaxCode.ts");
+      const specPath = path.join(projectDir, "api.yaml");
+      await writeFile(
+        taxCodePath,
+        'import { z } from "zod";\nexport const TaxCode = z.string();\n',
+        "utf8",
+      );
+      await writeFile(
+        specPath,
+        [
+          "openapi: 3.0.4",
+          "info: { title: Inherit, version: 1.0.0 }",
+          "paths:",
+          "  /items:",
+          "    get:",
+          "      operationId: listItems",
+          "      responses:",
+          '        "200":',
+          "          description: ok",
+          "components:",
+          "  schemas:",
+          "    Person:",
+          "      type: object",
+          "      required: [taxCode]",
+          "      properties:",
+          "        taxCode:",
+          "          type: string",
+          "          format: tax-code",
+        ].join("\n"),
+        "utf8",
+      );
+      await writeFile(
+        path.join(projectDir, "tsconfig.json"),
+        JSON.stringify({
+          contentMappers: [
+            {
+              extensions: [".yaml"],
+              options: {
+                cacheDir: "./.custom-cache",
+                extraProps: "strict",
+                formatOverrides: { "tax-code": "./TaxCode.ts#TaxCode" },
+                includeRoutes: true,
+                includeServer: true,
+              },
+              package: "@apical-ts/content-mapper",
+            },
+          ],
+        }),
+        "utf8",
+      );
+      await writeFile(
+        path.join(projectDir, "tsconfig.custom.json"),
+        JSON.stringify({
+          contentMappers: [
+            {
+              extensions: [".yaml"],
+              options: {
+                extraProps: "loose",
+                includeRoutes: true,
+              },
+              package: "@apical-ts/content-mapper",
+            },
+          ],
+        }),
+        "utf8",
+      );
+
+      const esbuildPlugin = setupEsbuild({ baseDir: projectDir });
+      const esbuildResult = (await esbuildPlugin.load!({
+        namespace: "apical-oas",
+        path: specPath,
+      })) as LoadResult;
+      expect(esbuildResult.contents).toContain("export * as routes from ");
+      expect(esbuildResult.contents).toContain("export * as server from ");
+      expect(esbuildResult.contents).toContain(".custom-cache");
+      const schemaMatch = /from "([^"]+schemas\/index\.ts)"/.exec(
+        esbuildResult.contents,
+      );
+      const personTs = await readFile(
+        path.join(
+          path.dirname(path.resolve(path.dirname(specPath), schemaMatch![1]!)),
+          "Person.ts",
+        ),
+        "utf8",
+      );
+      expect(personTs).toContain(".strict()");
+      expect(personTs).toContain("TaxCode");
+
+      const rollupPlugin = apicalOasRollup({
+        baseDir: projectDir,
+        extraProps: "loose",
+        includeServer: false,
+      });
+      const rollupResult = await rollupPlugin.load.call({}, specPath);
+      expect(rollupResult!.code).toContain("export * as routes from ");
+      expect(rollupResult!.code).not.toContain("export * as server from ");
+      const rollupMatch = /from "([^"]+schemas\/index\.ts)"/.exec(
+        rollupResult!.code,
+      );
+      const rollupPerson = await readFile(
+        path.join(
+          path.dirname(path.resolve(path.dirname(specPath), rollupMatch![1]!)),
+          "Person.ts",
+        ),
+        "utf8",
+      );
+      expect(rollupPerson).toContain(".loose()");
+
+      const disabledPlugin = apicalOasRollup({
+        baseDir: projectDir,
+        tsconfig: false,
+      });
+      const disabledResult = await disabledPlugin.load.call({}, specPath);
+      expect(disabledResult!.code).not.toContain("export * as routes from ");
+
+      const customPlugin = apicalOasRollup({
+        baseDir: projectDir,
+        tsconfig: "./tsconfig.custom.json",
+      });
+      const customResult = await customPlugin.load.call({}, specPath);
+      expect(customResult!.code).toContain("export * as routes from ");
+      expect(customResult!.code).not.toContain("export * as server from ");
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
 });

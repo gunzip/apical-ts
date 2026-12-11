@@ -23,13 +23,19 @@
       "types": "./dist/register.d.ts",
       "default": "./dist/register.js"
     },
+    "./tsconfig": "./tsconfig.preset.json",
+    "./tsconfig.json": "./tsconfig.preset.json",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "tsconfig.preset.json",
     "README.md",
     "LICENSE"
   ],
+  "bin": {
+    "apical-content-mapper": "./dist/cli.js"
+  },
   "typescript": {
     "contentMapper": {
       "exec": [
