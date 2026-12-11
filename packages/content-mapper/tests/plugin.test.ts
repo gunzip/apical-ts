@@ -609,7 +609,6 @@ describe("apicalOasRollup (vite, rollup)", () => {
       path.join(tmpdir(), "cm-plugin-tsconfig-"),
     );
     try {
-      const customCache = path.join(projectDir, ".custom-cache");
       const taxCodePath = path.join(projectDir, "TaxCode.ts");
       const specPath = path.join(projectDir, "api.yaml");
       await writeFile(

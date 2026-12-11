@@ -434,7 +434,7 @@ function buildInstallCommands(
 
   const commands: string[] = [];
   const addCmd = pm === "npm" ? "npm install" : `${pm} add`;
-  const devFlag = pm === "npm" ? "-D" : "-D";
+  const devFlag = "-D";
 
   if (runtimePackages.length > 0) {
     commands.push(`${addCmd} ${runtimePackages.join(" ")}`);
