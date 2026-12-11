@@ -22,14 +22,18 @@ export interface SpecFilter {
   include?: PathMatcher;
 }
 
-/** One parsed spec/fragment file, memoized on path plus its exact bytes. */
-export interface ParsedSpecFile {
+/** One parsed spec/fragment content payload without filesystem metadata. */
+export interface ParsedSpecContent {
   /** Raw bytes the parse was produced from; content equality is authoritative. */
   bytes: Buffer;
   content: string;
   document: unknown;
-  mtimeMs: number;
   parseError?: Error;
+}
+
+/** One parsed spec/fragment file, memoized on path plus its exact bytes. */
+export interface ParsedSpecFile extends ParsedSpecContent {
+  mtimeMs: number;
   size: number;
 }
 
@@ -68,6 +72,24 @@ export function isRelativeOrAbsolutePath(specifier: string): boolean {
 }
 
 /**
+ * Parses in-memory YAML (or JSON-in-YAML) spec/fragment content without
+ * touching the filesystem.
+ */
+export function parseSpecContent(
+  content: string,
+  rawBytes?: Buffer,
+): ParsedSpecContent {
+  const bytes = rawBytes ?? Buffer.from(content, "utf8");
+  const yamlResult = parseYamlDocumentWithError(content);
+  return {
+    bytes,
+    content,
+    document: yamlResult.document,
+    ...(yamlResult.parseError ? { parseError: yamlResult.parseError } : {}),
+  };
+}
+
+/**
  * Reads and parses a spec/fragment file.
  *
  * Every call stats and reads the file, so edits are always picked up. The
@@ -93,14 +115,10 @@ export async function readSpecFile(filePath: string): Promise<ParsedSpecFile> {
     return cached;
   }
 
-  const content = bytes.toString("utf8");
-  const yamlResult = parseYamlDocumentWithError(content);
+  const parsedContent = parseSpecContent(bytes.toString("utf8"), bytes);
   const parsed: ParsedSpecFile = {
-    bytes,
-    content,
-    document: yamlResult.document,
+    ...parsedContent,
     mtimeMs: stats.mtimeMs,
-    ...(yamlResult.parseError ? { parseError: yamlResult.parseError } : {}),
     size: stats.size,
   };
   parsedFileCache.delete(resolved);
@@ -182,7 +200,9 @@ const OPENAPI_JSON_FIELD_PATTERN =
   /[{,\s]"(?:openapi|swagger)"\s*:\s*"?\d+\.\d+/;
 
 /** Re-throws YAML syntax diagnostics for documents that identify as OpenAPI. */
-export function assertOpenApiYamlValid(spec: ParsedSpecFile): void {
+export function assertOpenApiYamlValid(
+  spec: Pick<ParsedSpecContent, "content" | "parseError">,
+): void {
   if (!spec.parseError) {
     return;
   }

@@ -2304,3 +2304,200 @@ describe("resolveCraftEntry", () => {
     ).toThrow(/Install @apical-ts\/craft next to @apical-ts\/content-mapper/);
   });
 });
+
+describe("in-memory content option", () => {
+  it("generates from options.content without reading disk and hits cache once saved", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const diskContent = [
+      "openapi: 3.0.4",
+      "info: { title: Disk, version: 1.0.0 }",
+      "paths:",
+      "  /disk:",
+      "    get:",
+      "      operationId: diskOp",
+      '      responses: { "200": { description: ok } }',
+      "",
+    ].join("\n");
+    const memoryContent = diskContent
+      .replace("Disk", "Memory")
+      .replace("/disk", "/memory")
+      .replace("diskOp", "memoryOp");
+    const spec = await specFile(directory, diskContent);
+
+    const generate = vi.fn(async (input: GenerateInput) => {
+      expect(input.input).toBe(spec);
+      expect(input.inputContent).toBe(memoryContent);
+      await mkdir(path.join(input.output, "client"), { recursive: true });
+      await writeFile(
+        path.join(input.output, "client", "index.ts"),
+        "export const memoryOp = () => {};\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(input.output, "client", "runtime.ts"),
+        "export const globalConfig = {};\n",
+        "utf8",
+      );
+    });
+
+    const first = await buildVirtualModuleWithDeps(spec, {
+      cacheDir,
+      content: memoryContent,
+      generate,
+    });
+    expect(generate).toHaveBeenCalledTimes(1);
+    const expectedOutDir = cacheDirFor(cacheDir, spec, memoryContent);
+    expect(first.code).toContain(
+      moduleSpecifier(spec, path.join(expectedOutDir, "client", "index.ts")),
+    );
+
+    // Saving the exact same content to disk reuses the already-published cache.
+    await writeFile(spec, memoryContent, "utf8");
+    const second = await buildVirtualModuleWithDeps(spec, {
+      cacheDir,
+      generate,
+    });
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(second.code).toBe(first.code);
+  });
+
+  it("handles concurrent calls with options.content while disk stays unchanged", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const spec = await specFile(
+      directory,
+      "openapi: 3.0.4\ninfo: { title: Disk, version: 1.0.0 }\npaths: {}\n",
+    );
+    const memoryContent = [
+      "openapi: 3.0.4",
+      "info: { title: Concurrent, version: 1.0.0 }",
+      "paths:",
+      "  /ping:",
+      "    get:",
+      "      operationId: ping",
+      '      responses: { "200": { description: ok } }',
+      "",
+    ].join("\n");
+
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let started = 0;
+
+    const generate = vi.fn(async (input: GenerateInput) => {
+      started += 1;
+      if (started === 1) {
+        await gate;
+      }
+      await mkdir(path.join(input.output, "client"), { recursive: true });
+      await writeFile(
+        path.join(input.output, "client", "index.ts"),
+        "export const ping = () => {};\n",
+        "utf8",
+      );
+      await writeFile(
+        path.join(input.output, "client", "runtime.ts"),
+        "export const globalConfig = {};\n",
+        "utf8",
+      );
+    });
+
+    const p1 = buildVirtualModule(spec, {
+      cacheDir,
+      content: memoryContent,
+      generate,
+    });
+    const p2 = buildVirtualModule(spec, {
+      cacheDir,
+      content: memoryContent,
+      generate,
+    });
+
+    await vi.waitFor(() => expect(started).toBe(1));
+    releaseFirst();
+
+    const [m1, m2] = await Promise.all([p1, p2]);
+    expect(m1).toBe(m2);
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves external $refs relative to specPath via the real pipeline when content differs from disk", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    await mkdir(path.join(directory, "schemas"), { recursive: true });
+    await writeFile(
+      path.join(directory, "schemas", "pet.yaml"),
+      [
+        "components:",
+        "  schemas:",
+        "    Pet:",
+        "      type: object",
+        "      required: [id]",
+        "      properties:",
+        "        id: { type: string }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const spec = await specFile(
+      directory,
+      "openapi: 3.0.4\ninfo: { title: Disk, version: 1.0.0 }\npaths: {}\n",
+    );
+    const memoryContent = [
+      "openapi: 3.0.4",
+      "info: { title: Live, version: 1.0.0 }",
+      "paths:",
+      "  /pets:",
+      "    get:",
+      "      operationId: getLivePets",
+      "      responses:",
+      '        "200":',
+      "          description: ok",
+      "          content:",
+      "            application/json:",
+      "              schema:",
+      '                $ref: "./schemas/pet.yaml#/components/schemas/Pet"',
+      "",
+    ].join("\n");
+
+    const result = await buildVirtualModuleWithDeps(spec, {
+      cacheDir,
+      content: memoryContent,
+    });
+    expect(result.watchFiles).toEqual([
+      spec,
+      path.join(directory, "schemas", "pet.yaml"),
+    ]);
+
+    const outDir = await ensureGenerated(spec, {
+      cacheDir,
+      content: memoryContent,
+    });
+    const clientIndex = await readFile(
+      path.join(outDir, "client", "index.ts"),
+      "utf8",
+    );
+    expect(clientIndex).toContain("getLivePets");
+  });
+
+  it("handles non-OpenAPI and invalid OpenAPI in-memory content without touching disk", async () => {
+    const directory = await tempDir();
+    const cacheDir = await tempDir();
+    const missingSpec = path.join(directory, "unsaved.yaml");
+
+    const textModule = await buildVirtualModule(missingSpec, {
+      cacheDir,
+      content: "port: 3000\n",
+    });
+    expect(textModule).toBe('export default "port: 3000\\n";\n');
+
+    await expect(
+      buildVirtualModule(missingSpec, {
+        cacheDir,
+        content: "openapi: 3.0.4\npaths: [invalid\n",
+      }),
+    ).rejects.toThrow();
+  });
+});

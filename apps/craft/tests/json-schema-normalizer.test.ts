@@ -1,6 +1,9 @@
 import { fileURLToPath } from "node:url";
 
-import { parseOpenAPIDocument } from "@apical-ts/core-utils";
+import {
+  fetchOpenAPIContent,
+  parseOpenAPIDocument,
+} from "@apical-ts/core-utils";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -14,7 +17,10 @@ describe("JSON Schema normalizer", () => {
       new URL("./integrations/fixtures/raw-json-schema.yaml", import.meta.url),
     );
 
-    const parsed = await parseOpenAPIDocument(specPath);
+    const parsed = parseOpenAPIDocument(
+      await fetchOpenAPIContent(specPath),
+      specPath,
+    );
     expect(isRawJsonSchemaDocument(parsed)).toBe(true);
 
     const normalized = normalizeRawJsonSchemaDocument(parsed, {
@@ -79,7 +85,10 @@ describe("JSON Schema normalizer", () => {
       ),
     );
 
-    const parsed = await parseOpenAPIDocument(specPath);
+    const parsed = parseOpenAPIDocument(
+      await fetchOpenAPIContent(specPath),
+      specPath,
+    );
     expect(isRawJsonSchemaDocument(parsed)).toBe(true);
 
     const normalized = normalizeRawJsonSchemaDocument(parsed, {
