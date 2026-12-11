@@ -18,16 +18,62 @@ import {
 export async function parseOpenAPI(
   filePathOrUrl: string,
 ): Promise<OpenAPIObject> {
-  const parsed = await parseOpenAPIDocument(filePathOrUrl);
+  const content = await fetchOpenAPIContent(filePathOrUrl);
+  const parsed = parseOpenAPIDocument(content, filePathOrUrl);
   return await convertParsedOpenAPI(parsed);
 }
 
-export async function parseOpenAPIDocument(
+/**
+ * Fetches OpenAPI or JSON Schema content from a URL or local file path.
+ */
+export async function fetchOpenAPIContent(
   filePathOrUrl: string,
-  content?: string,
-): Promise<unknown> {
-  const fileContent = content ?? (await fetchContent(filePathOrUrl));
-  return parseOpenAPIContent(fileContent, filePathOrUrl);
+): Promise<string> {
+  if (isUrl(filePathOrUrl)) {
+    console.log(`🌐 Fetching OpenAPI specification from: ${filePathOrUrl}`);
+    const response = await fetch(filePathOrUrl);
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch from ${filePathOrUrl}: ${response.status} ${response.statusText}`,
+      );
+    }
+    return await response.text();
+  }
+  return await fs.readFile(filePathOrUrl, "utf-8");
+}
+
+/**
+ * Parses raw OpenAPI or JSON Schema text using `filePathOrUrl` to infer format.
+ */
+export function parseOpenAPIDocument(
+  content: string,
+  filePathOrUrl: string,
+): unknown {
+  const extension = getFileExtension(filePathOrUrl);
+  let parsed: unknown;
+
+  if (extension === "yaml" || extension === "yml") {
+    parsed = yaml.load(content);
+  } else if (extension === "json") {
+    parsed = JSON.parse(content);
+  } else if (isUrl(filePathOrUrl)) {
+    // For URLs without clear extension, try to parse as YAML first, then JSON
+    try {
+      parsed = yaml.load(content);
+    } catch {
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        throw new Error(
+          `Unable to parse content from ${filePathOrUrl} as YAML or JSON`,
+        );
+      }
+    }
+  } else {
+    throw new Error(`Unsupported file extension: ${extension}`);
+  }
+
+  return parsed;
 }
 
 export async function convertParsedOpenAPI(
@@ -93,59 +139,8 @@ export function hasExternalRefPointers(document: unknown): boolean {
   return false;
 }
 
-function parseOpenAPIContent(
-  fileContent: string,
-  filePathOrUrl: string,
-): unknown {
-  const extension = getFileExtension(filePathOrUrl);
-  let parsed: unknown;
-
-  if (extension === "yaml" || extension === "yml") {
-    parsed = yaml.load(fileContent);
-  } else if (extension === "json") {
-    parsed = JSON.parse(fileContent);
-  } else {
-    // For URLs without clear extension, try to parse as YAML first, then JSON
-    if (isUrl(filePathOrUrl)) {
-      try {
-        parsed = yaml.load(fileContent);
-      } catch {
-        try {
-          parsed = JSON.parse(fileContent);
-        } catch {
-          throw new Error(
-            `Unable to parse content from ${filePathOrUrl} as YAML or JSON`,
-          );
-        }
-      }
-    } else {
-      throw new Error(`Unsupported file extension: ${extension}`);
-    }
-  }
-
-  return parsed;
-}
-
 function isExternalRefPointer(ref: string): boolean {
   return ref !== "" && !ref.startsWith("#");
-}
-
-/**
- * Fetches content from a URL or reads from a local file
- */
-async function fetchContent(input: string): Promise<string> {
-  if (isUrl(input)) {
-    console.log(`🌐 Fetching OpenAPI specification from: ${input}`);
-    const response = await fetch(input);
-    if (!response.ok) {
-      throw new Error(
-        `Failed to fetch from ${input}: ${response.status} ${response.statusText}`,
-      );
-    }
-    return await response.text();
-  } else {
-    return await fs.readFile(input, "utf-8");
-  }
 }
 
 /**

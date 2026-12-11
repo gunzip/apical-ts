@@ -11,6 +11,7 @@ import {
   applyGeneratedOperationIds,
   convertParsedOpenAPI,
   createPackageFiles,
+  fetchOpenAPIContent,
   generateSchemas,
   hasExternalRefPointers,
   parseOpenAPIDocument,
@@ -244,7 +245,8 @@ async function parseAndPreprocessOpenAPI(
   inputContent?: string,
 ): Promise<OpenAPIObject> {
   profiler?.start("parse:load-source");
-  const parsedOpenApi = await parseOpenAPIDocument(input, inputContent);
+  const rawContent = inputContent ?? (await fetchOpenAPIContent(input));
+  const parsedOpenApi = parseOpenAPIDocument(rawContent, input);
   profiler?.end("parse:load-source");
 
   profiler?.start("parse:detect-external-refs");
@@ -255,18 +257,13 @@ async function parseAndPreprocessOpenAPI(
   if (hasExternalRefs) {
     try {
       profiler?.start("parse:bundle-external-refs");
-      documentToConvert =
-        inputContent !== undefined
-          ? await $RefParser.bundle(
-              input,
-              parsedOpenApi as Parameters<typeof $RefParser.bundle>[1],
-              {
-                mutateInputSchema: false,
-              },
-            )
-          : await $RefParser.bundle(input, {
-              mutateInputSchema: false,
-            });
+      documentToConvert = await $RefParser.bundle(
+        input,
+        parsedOpenApi as Parameters<typeof $RefParser.bundle>[1],
+        {
+          mutateInputSchema: false,
+        },
+      );
       profiler?.end("parse:bundle-external-refs");
       console.log("✅ Successfully resolved external $ref pointers");
     } catch (error) {
