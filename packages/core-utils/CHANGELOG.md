@@ -1,5 +1,16 @@
 # @apical-ts/core-utils
 
+## 0.24.0
+
+### Minor Changes
+
+- 31eba9b: Separate OpenAPI I/O (`fetchOpenAPIContent`) from pure synchronous parsing
+  (`parseOpenAPIDocument(content, filePathOrUrl)`), unify `generate` via
+  `inputContent` and `$RefParser.bundle(input, parsedOpenApi, ...)`, and forward
+  `params.content` in the TypeScript 7.1 content mapper `transform` handler so
+  editor edits refresh types live without poisoning TypeScript's parse cache or
+  requiring a TS Server restart.
+
 ## 0.23.4
 
 ### Patch Changes
@@ -24,6 +35,7 @@
 
   Two generator bugs made the generated client/server fail `tsc` (TS2678 /
   TS2724 / TS1149):
+
   - Route request maps corrupted content-type keys containing `;` (e.g.
     `text/plain;charset=UTF-8` became `text/plain,charset=UTF-8`) when
     converting the type-shape map into an object literal via

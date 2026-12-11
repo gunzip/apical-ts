@@ -1,5 +1,12 @@
 # @apical-ts/server-generator
 
+## 0.14.15
+
+### Patch Changes
+
+- Updated dependencies [31eba9b]
+  - @apical-ts/core-utils@0.24.0
+
 ## 0.14.14
 
 ### Patch Changes
