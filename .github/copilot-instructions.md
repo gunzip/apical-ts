@@ -18,13 +18,13 @@ capabilities, supporting OpenAPI 2.0, 3.0.x, and 3.1.x specifications.
 ### Prerequisites
 
 - **Node.js**: Version 24+ (specified in `.node-version`)
-- **Package Manager**: pnpm 12.3.4 (ALWAYS use pnpm, not npm)
+- **Package Manager**: pnpm 12.30.1 (ALWAYS use pnpm, not npm)
 
 ### Setup Commands
 
 ```bash
 # Install pnpm if not available
-npm install -g pnpm@12.3.4
+npm install -g pnpm@12.30.1
 
 # Install dependencies (ALWAYS run this first)
 pnpm install
