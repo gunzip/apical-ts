@@ -24,7 +24,7 @@ catalog:
   embedme: ^1.22.1
   oxfmt: ^0.41.0
   typescript: ^7.0.2
-  vite: ^8.3.5
+  vite: ^8.3.7
   vitest: ^5.0.5
   zod: ^4.6.7
 
