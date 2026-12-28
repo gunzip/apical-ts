@@ -443,13 +443,13 @@ importers:
     dependencies:
       '@hono/zod-validator':
         specifier: ^0.7.6
-        version: 0.7.6(hono@4.13.16)(zod@4.6.7)
+        version: 0.7.6(hono@4.13.26)(zod@4.6.7)
       '@standard-schema/spec':
         specifier: 'catalog:'
         version: 1.1.0
       hono:
-        specifier: ^4.13.16
-        version: 4.13.16
+        specifier: ^4.13.26
+        version: 4.13.26
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -459,7 +459,7 @@ importers:
         version: link:../../apps/craft
       '@hono/node-server':
         specifier: ^2.1.6
-        version: 2.1.6(hono@4.13.16)
+        version: 2.1.6(hono@4.13.26)
       '@tsconfig/node24':
         specifier: 'catalog:'
         version: 24.0.5
@@ -5992,8 +5992,8 @@ packages:
   hoist-non-react-statics@3.3.2:
     resolution: {integrity: sha512-/gGivxi8JPKWNm/W0jSmzcMPpfpPLc3dY/6GxhX2hQ9iGj3aDfklV4ET7NjKpSinLpJ5vafa9iiGIEZg10SfBw==}
 
-  hono@4.13.16:
-    resolution: {integrity: sha512-AOLOEhvrV+iH92xXCnFr/5+3KjPKcI3xP63XJtX5spAnkznPdHijlIsUTpi7/9EhWqrTCekw5c5zh1K+YsVw7A==}
+  hono@4.13.26:
+    resolution: {integrity: sha512-VHFrQfA69ha3J0bpxZ0P0GgoKVv6vMH6kmhYC5jmWfRrDt3z5GspR7UrCSyDAc63reI9VvsfdWvPUXjzNU3xYQ==}
     engines: {node: '>=16.9.0'}
 
   hookable@6.1.2:
@@ -11944,13 +11944,13 @@ snapshots:
     dependencies:
       '@hapi/hoek': 9.3.0
 
-  '@hono/node-server@2.1.6(hono@4.13.16)':
+  '@hono/node-server@2.1.6(hono@4.13.26)':
     dependencies:
-      hono: 4.13.16
+      hono: 4.13.26
 
-  '@hono/zod-validator@0.7.6(hono@4.13.16)(zod@4.6.7)':
+  '@hono/zod-validator@0.7.6(hono@4.13.26)(zod@4.6.7)':
     dependencies:
-      hono: 4.13.16
+      hono: 4.13.26
       zod: 4.6.7
 
   '@humanfs/core@0.19.2':
@@ -15678,7 +15678,7 @@ snapshots:
     dependencies:
       react-is: 16.13.1
 
-  hono@4.13.16: {}
+  hono@4.13.26: {}
 
   hookable@6.1.2: {}
 
